@@ -11,14 +11,14 @@ VoiceForge is an Electron desktop app for Windows that wraps the React frontend 
 
 Large folders are ignored: `node_modules/`, `src-tauri/target/`, bundled `src-tauri/binaries/*.exe` (rebuild with `python backend/build_backend.py`).
 
-### GitHub remotes (V3 vs legacy)
+### GitHub remotes (Tauri V3 vs legacy)
 
 | Repo | Stack | URL |
 |------|--------|-----|
-| **VoiceForge-V3** (this tree) | Tauri + React + FastAPI | [github.com/Nirmanova/VoiceForge-V3](https://github.com/Nirmanova/VoiceForge-V3) |
+| **VoiceForge-Tauri** (this tree) | Tauri + React + FastAPI | [github.com/Nirmanova/VoiceForge-Tauri](https://github.com/Nirmanova/VoiceForge-Tauri) |
 | **VoiceForge** (original) | Electron + React + FastAPI | [github.com/Nirmanova/VoiceForge](https://github.com/Nirmanova/VoiceForge) |
 
-**First push (after you create an empty `VoiceForge-V3` repo on GitHub — no README / no .gitignore):**
+**Push updates:**
 
 ```bash
 git push -u origin main
@@ -26,7 +26,7 @@ git push -u origin develop
 git push origin baseline-2026-03-20
 ```
 
-SSH instead of HTTPS: `git remote set-url origin git@github.com:Nirmanova/VoiceForge-V3.git`
+SSH instead of HTTPS: `git remote set-url origin git@github.com:Nirmanova/VoiceForge-Tauri.git`
 
 ## One-click launch (Windows)
 
