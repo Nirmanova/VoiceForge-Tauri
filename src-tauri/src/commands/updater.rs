@@ -1,22 +1,25 @@
 use tauri::AppHandle;
+use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_store::StoreExt;
-use tauri_plugin_updater::UpdaterExt;
 
 const STORE_NAME: &str = "voiceforge-app.json";
 
+/// Auto-updater plugin is disabled until signing + update endpoint are configured.
 #[tauri::command]
 pub async fn check_for_updates(app: AppHandle) -> Result<(), String> {
-    let updater = app.updater()
-        .map_err(|e| format!("Updater not available: {}", e))?;
-    let _update = updater.check()
-        .await
-        .map_err(|e| format!("Update check failed: {}", e))?;
+    app.notification()
+        .builder()
+        .title("VoiceForge")
+        .body("Automatic updates are not enabled yet. Install new builds from GitHub when you publish releases.")
+        .show()
+        .map_err(|e| format!("Notification error: {}", e))?;
     Ok(())
 }
 
 #[tauri::command]
 pub fn get_update_channel(app: AppHandle) -> Result<String, String> {
-    let store = app.store(STORE_NAME)
+    let store = app
+        .store(STORE_NAME)
         .map_err(|e| format!("Store error: {}", e))?;
     let val = store.get("updateChannel");
     match val {
@@ -27,7 +30,8 @@ pub fn get_update_channel(app: AppHandle) -> Result<String, String> {
 
 #[tauri::command]
 pub fn set_update_channel(app: AppHandle, channel: String) -> Result<(), String> {
-    let store = app.store(STORE_NAME)
+    let store = app
+        .store(STORE_NAME)
         .map_err(|e| format!("Store error: {}", e))?;
     store.set("updateChannel", serde_json::json!(channel));
     store.save().map_err(|e| format!("Save error: {}", e))?;

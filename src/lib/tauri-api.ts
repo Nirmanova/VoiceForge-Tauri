@@ -95,11 +95,12 @@ export const tauriAPI: ElectronAPI = {
       (arr) => new Uint8Array(arr).buffer as ArrayBuffer
     ),
 
+  /** Shows a notice: in-app auto-update is off until updater is configured in Rust. */
   checkForUpdates: () => invoke<void>("check_for_updates"),
 
-  downloadUpdate: () => invoke<void>("check_for_updates"), // Tauri auto-downloads
+  downloadUpdate: () => invoke<void>("check_for_updates"),
 
-  installUpdate: () => invoke<void>("check_for_updates"), // Tauri auto-installs
+  installUpdate: () => invoke<void>("check_for_updates"),
 
   getUpdateChannel: () =>
     invoke<"stable" | "beta">("get_update_channel"),

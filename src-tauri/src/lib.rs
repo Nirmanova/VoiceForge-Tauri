@@ -31,10 +31,7 @@ pub fn run() {
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_fs::init())
-        // Auto-updater — requires pubkey in tauri.conf.json plugins.updater section.
-        // Run: pnpm tauri signer generate  (saves key to ~/.tauri/voiceforge.key)
-        // Then paste the printed pubkey into tauri.conf.json and set your endpoint URL.
-        .plugin(tauri_plugin_updater::Builder::new().build())
+        // tauri_plugin_updater: re-enable when signing + JSON endpoint are ready (see README).
         // ── Managed state ──
         .manage(Mutex::new(app_state))
         // ── Commands ──

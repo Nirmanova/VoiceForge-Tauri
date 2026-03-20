@@ -95,10 +95,6 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning("[VoiceForge] History init/cleanup failed: %s", e)
 
-    # FFmpeg preprocessing removed — all STT providers accept the frontend's
-    # 16 kHz mono PCM WAV natively and handle resampling server-side.
-    app.state.audio_preprocessor = None
-
     # Shared httpx client — keeps TCP connections alive across requests,
     # avoiding TLS handshake overhead (~50-200ms) per STT/LLM call.
     app.state.http_client = httpx.AsyncClient(

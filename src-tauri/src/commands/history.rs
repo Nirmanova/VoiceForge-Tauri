@@ -1,5 +1,5 @@
 use std::sync::Mutex;
-use tauri::{AppHandle, State};
+use tauri::State;
 
 use crate::db::{Database, HistoryEntry};
 

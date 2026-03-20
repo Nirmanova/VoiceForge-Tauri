@@ -50,16 +50,5 @@
       }
     },
     "copyright": "Copyright © 2026 Hemant Bajaj"
-  },
-  "plugins": {
-    "updater": {
-      "pubkey": "REPLACE_WITH_OUTPUT_OF: pnpm tauri signer generate",
-      "endpoints": [
-        "https://REPLACE_WITH_YOUR_UPDATE_SERVER/releases/latest/{{target}}/{{arch}}/{{current_version}}"
-      ],
-      "windows": {
-        "installMode": "passive"
-      }
-    }
   }
 }

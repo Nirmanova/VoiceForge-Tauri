@@ -28,6 +28,10 @@ git push origin baseline-2026-03-20
 
 SSH instead of HTTPS: `git remote set-url origin git@github.com:Nirmanova/VoiceForge-Tauri.git`
 
+### Tauri auto-updates (disabled)
+
+The `tauri-plugin-updater` dependency and `plugins.updater` config are **removed** until you add code signing and a hosted update JSON (see [Tauri updater](https://v2.tauri.app/plugin/updater/)). **Check for Updates** in the tray shows a short notice instead of downloading builds.
+
 ## One-click launch (Windows)
 
 To start the full app with one double-click (Vite + Backend + Electron):
