@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=240, height=52">
+  <title>VoiceForge Pill</title>
+  <link rel="stylesheet" href="pill.css">
+</head>
+<body>
+  <div class="pill" id="pill">
+    <div class="pill-drag">
+      <div class="icon-wrap" id="iconWrap">
+        <div class="icon icon-recording" id="iconRecording">
+          <div class="waveform" id="waveform"><span></span><span></span><span></span><span></span><span></span><span></span></div>
+        </div>
+        <div class="icon icon-processing" id="iconProcessing"></div>
+        <div class="icon icon-done" id="iconDone"></div>
+        <div class="icon icon-error" id="iconError"></div>
+        <div class="icon icon-info" id="iconInfo"></div>
+      </div>
+      <div class="text-wrap">
+        <div class="status-text" id="statusText">Ready</div>
+        <div class="sub-text" id="subText"></div>
+      </div>
+      <div class="right-wrap">
+        <div class="duration" id="duration"></div>
+        <button type="button" class="close-btn" id="closeBtn" title="Close">×</button>
+      </div>
+    </div>
+  </div>
+  <script src="pill.js"></script>
+</body>
+</html>

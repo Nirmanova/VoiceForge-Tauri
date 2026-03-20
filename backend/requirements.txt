@@ -1,0 +1,18 @@
+fastapi==0.115.6
+uvicorn==0.34.0
+python-multipart==0.0.19
+httpx==0.28.1
+pydub==0.25.1
+static-ffmpeg>=2.5
+
+# sarvamai>=0.1.20  # unused — sarvam.py uses httpx REST API directly
+
+# OCR for contextual awareness (optional — requires Tesseract binary on PATH)
+Pillow>=10.0.0
+pytesseract>=0.3.10
+
+# Local STT (optional — for Local Whisper and IndicWhisper in Settings)
+# Uncomment to enable:
+# faster-whisper>=1.0.0
+# transformers>=4.35.0
+# torch>=2.0.0

@@ -1,0 +1,65 @@
+{
+  "$schema": "https://raw.githubusercontent.com/tauri-apps/tauri/dev/crates/tauri-config-schema/schema.json",
+  "productName": "VoiceForge",
+  "version": "2.0.0",
+  "identifier": "com.hemantbajaj.voiceforge",
+  "build": {
+    "frontendDist": "../dist",
+    "devUrl": "http://localhost:5000",
+    "beforeDevCommand": "npm run dev:vite",
+    "beforeBuildCommand": "npm run build:vite"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "VoiceForge",
+        "width": 680,
+        "height": 540,
+        "minWidth": 520,
+        "minHeight": 420,
+        "decorations": true,
+        "visible": false,
+        "center": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' http://localhost:* http://127.0.0.1:* https:; media-src 'self' blob:;"
+    },
+    "trayIcon": {
+      "iconPath": "icons/icon-tray.ico",
+      "tooltip": "VoiceForge"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": [
+      "icons/icon.ico",
+      "icons/icon.png"
+    ],
+    "externalBin": [
+      "binaries/VoiceForge-Backend"
+    ],
+    "resources": [],
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico",
+        "displayLanguageSelector": false,
+        "installMode": "both"
+      }
+    },
+    "copyright": "Copyright © 2026 Hemant Bajaj"
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "REPLACE_WITH_OUTPUT_OF: pnpm tauri signer generate",
+      "endpoints": [
+        "https://REPLACE_WITH_YOUR_UPDATE_SERVER/releases/latest/{{target}}/{{arch}}/{{current_version}}"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
+}
