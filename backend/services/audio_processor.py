@@ -2,7 +2,11 @@
 Audio format conversion for VoiceForge.
 
 Format conversion only — no enhancement, no filtering.
-Converts to 16-bit PCM mono WAV at the correct sample rate per provider.
+`convert_to_wav` can produce 16-bit PCM mono WAV at 16 kHz when pydub is available.
+
+The STT router currently passes uploads through `encode_audio_for_provider`, which returns
+the original path (browser typically sends WebM/Opus; cloud STT APIs accept that). Local
+Whisper / IndicWhisper use faster-whisper / HF pipelines that read the file path directly.
 """
 
 import logging
@@ -48,7 +52,12 @@ def convert_to_wav(audio_path: str) -> str:
         return audio_path
     try:
         audio = AudioSegment.from_file(audio_path)
-        temp_dir = tempfile.mkdtemp()
+        try:
+            from config import VOICEFORGE_MKDTEMP_PREFIX
+            prefix = VOICEFORGE_MKDTEMP_PREFIX
+        except ImportError:
+            prefix = "voiceforge-"
+        temp_dir = tempfile.mkdtemp(prefix=prefix)
         out_path = os.path.join(temp_dir, f"{uuid.uuid4().hex}.wav")
         audio = (
             audio.set_frame_rate(WAV_SAMPLE_RATE)
@@ -62,9 +71,5 @@ def convert_to_wav(audio_path: str) -> str:
 
 
 def encode_audio_for_provider(processed_path: str, provider: str) -> str:
-    """
-    Return the audio path to use for the given STT provider.
-    All providers receive the WAV path unchanged.
-    Sample rate conversion is handled by the AudioPreprocessor.
-    """
+    """Return the path to upload for this provider (currently the original file unchanged)."""
     return processed_path

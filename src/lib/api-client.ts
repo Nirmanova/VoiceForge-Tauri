@@ -739,9 +739,10 @@ export interface MultiSTTResultEntry {
 export interface MultiSTTResult {
   results: MultiSTTResultEntry[];
   merged_transcript: string;
-  merge_path: "fast_path" | "needs_llm";
-  merge_confidence: number;
-  sources_used: string[];
+  /** fast_path = deterministic merge; prism = LLM merge (matches backend). Omitted when raw-only response. */
+  merge_path?: "fast_path" | "prism";
+  merge_confidence?: number;
+  sources_used?: string[];
   audio_stats?: {
     original_duration: number;
     processed_duration: number;

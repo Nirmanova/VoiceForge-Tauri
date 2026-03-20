@@ -18,6 +18,7 @@ from services.correction_service import load_corrections
 from services.snippet_service import apply_snippets
 from services.language_map import map_language
 from services.stt_merge import STTResult, merge_transcripts, confidence_from_provider_result
+from config import VOICEFORGE_MKDTEMP_PREFIX
 import logging
 
 logger = logging.getLogger(__name__)
@@ -68,6 +69,69 @@ def _is_retryable_error(result: dict) -> bool:
     return False
 
 
+def _effective_stt_timeout(provider: str, timeout: int) -> float:
+    """Wait at least the provider floor (slow polling APIs) and at most the client-requested timeout."""
+    floor = STT_PROVIDER_TIMEOUTS.get(provider.lower(), DEFAULT_STT_TIMEOUT)
+    try:
+        u = float(timeout)
+    except (TypeError, ValueError):
+        return floor
+    if u <= 0:
+        return floor
+    return max(u, floor)
+
+
+def _stt_coro_factory(
+    provider_lower: str,
+    provider_module,
+    upload_path: str,
+    model: str,
+    language: str,
+    api_key: str,
+    dict_entries: list,
+    timeout: int,
+    mode: str,
+    formatted_hint: str,
+    http_client,
+):
+    """Return a zero-arg factory so each retry awaits a fresh coroutine."""
+
+    def factory():
+        if provider_lower == "sarvam":
+            return provider_module.transcribe(
+                upload_path,
+                model,
+                language,
+                api_key,
+                dict_entries,
+                timeout,
+                selected_mode=mode,
+                stt_hint_prompt=formatted_hint,
+            )
+        if provider_lower in ("openai", "groq", "assemblyai"):
+            return provider_module.transcribe(
+                upload_path,
+                model,
+                language,
+                api_key,
+                dict_entries,
+                timeout,
+                stt_hint_prompt=formatted_hint,
+                client=http_client,
+            )
+        return provider_module.transcribe(
+            upload_path,
+            model,
+            language,
+            api_key if provider_lower not in ("local_whisper", "indic_whisper") else (api_key or ""),
+            dict_entries,
+            timeout,
+            stt_hint_prompt=formatted_hint,
+        )
+
+    return factory
+
+
 async def _with_timeout(coro_factory, provider: str, timeout: float | None = None, *, is_factory: bool = False, max_retries: int | None = None) -> dict:
     """Wrap STT coroutine with timeout and retry logic.
 
@@ -79,7 +143,10 @@ async def _with_timeout(coro_factory, provider: str, timeout: float | None = Non
     other provider acts as the fallback).
     """
     retries = max_retries if max_retries is not None else MAX_RETRIES
-    t = timeout or STT_PROVIDER_TIMEOUTS.get(provider.lower(), DEFAULT_STT_TIMEOUT)
+    if timeout is not None and timeout > 0:
+        t = float(timeout)
+    else:
+        t = STT_PROVIDER_TIMEOUTS.get(provider.lower(), DEFAULT_STT_TIMEOUT)
     last_result = {"error": f"{provider} failed", "transcript": ""}
 
     for attempt in range(1 + retries):
@@ -165,7 +232,7 @@ async def transcribe(
     provider_lower = (provider or "").strip().lower()
     logger.info(f"[VoiceForge STT] transcribe received: provider={provider_lower}, model={model}, language={language}")
 
-    temp_dir = tempfile.mkdtemp()
+    temp_dir = tempfile.mkdtemp(prefix=VOICEFORGE_MKDTEMP_PREFIX)
     ext = os.path.splitext(audio.filename or "audio.webm")[1] or ".webm"
     safe_filename = f"{uuid.uuid4().hex}{ext}"
     audio_path = os.path.join(temp_dir, safe_filename)
@@ -210,29 +277,24 @@ async def transcribe(
             )
 
         logger.info(f"[VoiceForge STT] calling {provider_lower}.transcribe with model={model}, language={language}")
-        # Pass shared httpx client to providers that support it (avoids TLS handshake per request)
         http_client = getattr(request.app.state, "http_client", None)
-        if provider_lower == "sarvam":
-            stt_coro = provider_module.transcribe(
-                upload_path, model, language, api_key,
-                dict_entries, timeout, selected_mode=mode,
-                stt_hint_prompt=formatted_hint,
-            )
-        elif provider_lower in ("openai", "groq", "assemblyai"):
-            stt_coro = provider_module.transcribe(
-                upload_path, model, language, api_key,
-                dict_entries, timeout,
-                stt_hint_prompt=formatted_hint,
-                client=http_client,
-            )
-        else:
-            stt_coro = provider_module.transcribe(
-                upload_path, model, language, api_key if provider_lower not in ("local_whisper", "indic_whisper") else (api_key or ""),
-                dict_entries, timeout,
-                stt_hint_prompt=formatted_hint,
-            )
-
-        result = await _with_timeout(stt_coro, provider_lower, timeout=float(timeout))
+        stt_factory = _stt_coro_factory(
+            provider_lower,
+            provider_module,
+            upload_path,
+            model,
+            language,
+            api_key,
+            dict_entries,
+            timeout,
+            mode,
+            formatted_hint,
+            http_client,
+        )
+        eff_timeout = _effective_stt_timeout(provider_lower, timeout)
+        result = await _with_timeout(
+            stt_factory, provider_lower, timeout=eff_timeout, is_factory=True
+        )
         t_stt = time.perf_counter()
 
         if result.get("error"):
@@ -364,7 +426,7 @@ async def transcribe_stream(
 
     async def event_generator():
         t0 = time.perf_counter()
-        temp_dir = tempfile.mkdtemp()
+        temp_dir = tempfile.mkdtemp(prefix=VOICEFORGE_MKDTEMP_PREFIX)
         safe_filename = f"{uuid.uuid4().hex}{audio_ext}"
         audio_path = os.path.join(temp_dir, safe_filename)
         paths_to_clean: list[str] = [audio_path]
@@ -404,28 +466,25 @@ async def transcribe_stream(
                 return
 
             http_client = getattr(request.app.state, "http_client", None)
-            if provider_lower == "sarvam":
-                stt_coro = provider_module.transcribe(
-                    upload_path, model, language, api_key,
-                    dict_entries, timeout, selected_mode=mode,
-                    stt_hint_prompt=formatted_hint,
-                )
-            elif provider_lower in ("openai", "groq", "assemblyai"):
-                stt_coro = provider_module.transcribe(
-                    upload_path, model, language, api_key,
-                    dict_entries, timeout,
-                    stt_hint_prompt=formatted_hint,
-                    client=http_client,
-                )
-            else:
-                stt_coro = provider_module.transcribe(
-                    upload_path, model, language, api_key if provider_lower not in ("local_whisper", "indic_whisper") else (api_key or ""),
-                    dict_entries, timeout,
-                    stt_hint_prompt=formatted_hint,
-                )
+            stt_factory = _stt_coro_factory(
+                provider_lower,
+                provider_module,
+                upload_path,
+                model,
+                language,
+                api_key,
+                dict_entries,
+                timeout,
+                mode,
+                formatted_hint,
+                http_client,
+            )
+            eff_timeout = _effective_stt_timeout(provider_lower, timeout)
 
             # ── Stage 1: STT ────────────────────────────────────────────────
-            result = await _with_timeout(stt_coro, provider_lower, timeout=float(timeout))
+            result = await _with_timeout(
+                stt_factory, provider_lower, timeout=eff_timeout, is_factory=True
+            )
             t_stt = time.perf_counter()
 
             if result.get("error"):
@@ -544,7 +603,7 @@ async def transcribe_dual(
     mode: str = Form("auto"),
 ):
     t0 = time.perf_counter()
-    temp_dir = tempfile.mkdtemp()
+    temp_dir = tempfile.mkdtemp(prefix=VOICEFORGE_MKDTEMP_PREFIX)
     ext = os.path.splitext(audio.filename or "audio.webm")[1] or ".webm"
     safe_filename = f"{uuid.uuid4().hex}{ext}"
     audio_path = os.path.join(temp_dir, safe_filename)
@@ -592,6 +651,8 @@ async def transcribe_dual(
             "indic_whisper": indic_whisper,
         }
 
+        http_client = getattr(request.app.state, "http_client", None)
+
         async def run_stt(provider_id, model, language, api_key):
             pid_lower = (provider_id or "").strip().lower()
             try:
@@ -606,6 +667,11 @@ async def transcribe_dual(
                         path, model, language, api_key,
                         dict_entries, timeout, selected_mode=mode,
                         stt_hint_prompt=hint,
+                    )
+                elif pid_lower in ("openai", "groq", "assemblyai"):
+                    result = await provider_module.transcribe(
+                        path, model, language, api_key, dict_entries, timeout,
+                        stt_hint_prompt=hint, client=http_client,
                     )
                 else:
                     result = await provider_module.transcribe(
@@ -623,12 +689,14 @@ async def transcribe_dual(
             _with_timeout(
                 lambda: run_stt(primary_provider, primary_model, primary_language, primary_api_key),
                 primary_provider,
+                timeout=_effective_stt_timeout(primary_lower, timeout),
                 is_factory=True,
                 max_retries=0,
             ),
             _with_timeout(
                 lambda: run_stt(secondary_provider, secondary_model, secondary_language, secondary_api_key),
                 secondary_provider,
+                timeout=_effective_stt_timeout(secondary_lower, timeout),
                 is_factory=True,
                 max_retries=0,
             ),
@@ -850,7 +918,7 @@ async def transcribe_dual_stream(
 
     async def event_generator():
         t0 = time.perf_counter()
-        temp_dir = tempfile.mkdtemp()
+        temp_dir = tempfile.mkdtemp(prefix=VOICEFORGE_MKDTEMP_PREFIX)
         safe_filename = f"{uuid.uuid4().hex}{audio_ext}"
         audio_path = os.path.join(temp_dir, safe_filename)
         paths_to_clean: list[str] = [audio_path]
@@ -889,6 +957,8 @@ async def transcribe_dual_stream(
                 "deepgram": deepgram, "local_whisper": local_whisper, "indic_whisper": indic_whisper,
             }
 
+            http_client = getattr(request.app.state, "http_client", None)
+
             async def run_stt(provider_id, model_name, language, api_key):
                 pid_lower = (provider_id or "").strip().lower()
                 try:
@@ -903,6 +973,11 @@ async def transcribe_dual_stream(
                             dict_entries, timeout, selected_mode=mode,
                             stt_hint_prompt=hint,
                         )
+                    elif pid_lower in ("openai", "groq", "assemblyai"):
+                        result = await provider_module.transcribe(
+                            path, model_name, language, api_key, dict_entries, timeout,
+                            stt_hint_prompt=hint, client=http_client,
+                        )
                     else:
                         result = await provider_module.transcribe(
                             path, model_name, language, api_key, dict_entries, timeout,
@@ -916,13 +991,17 @@ async def transcribe_dual_stream(
             primary_task = asyncio.create_task(
                 _with_timeout(
                     lambda: run_stt(primary_provider, primary_model, primary_language, primary_api_key),
-                    primary_provider, is_factory=True, max_retries=0,
+                    primary_provider,
+                    timeout=_effective_stt_timeout(primary_lower, timeout),
+                    is_factory=True, max_retries=0,
                 )
             )
             secondary_task = asyncio.create_task(
                 _with_timeout(
                     lambda: run_stt(secondary_provider, secondary_model, sec_lang, secondary_api_key),
-                    secondary_provider, is_factory=True, max_retries=0,
+                    secondary_provider,
+                    timeout=_effective_stt_timeout(secondary_lower, timeout),
+                    is_factory=True, max_retries=0,
                 )
             )
 
@@ -1140,7 +1219,7 @@ async def transcribe_multi(
             content={"error": "Multi-STT requires at least 2 providers"},
         )
 
-    temp_dir = tempfile.mkdtemp()
+    temp_dir = tempfile.mkdtemp(prefix=VOICEFORGE_MKDTEMP_PREFIX)
     ext = os.path.splitext(audio.filename or "audio.webm")[1] or ".webm"
     safe_filename = f"{uuid.uuid4().hex}{ext}"
     audio_path = os.path.join(temp_dir, safe_filename)
@@ -1183,6 +1262,8 @@ async def transcribe_multi(
 
         provider_hints = {p: format_hint_prompt(stt_hint_prompt, p) for p in active_providers}
 
+        http_client = getattr(request.app.state, "http_client", None)
+
         async def run_one(cfg: dict) -> dict:
             pid = (cfg.get("provider", "") or "").strip().lower()
             model = cfg.get("model", "")
@@ -1200,6 +1281,11 @@ async def transcribe_multi(
                         dict_entries, timeout, selected_mode=mode,
                         stt_hint_prompt=hint,
                     )
+                elif pid in ("openai", "groq", "assemblyai"):
+                    result = await mod.transcribe(
+                        path, model, language, api_key, dict_entries, timeout,
+                        stt_hint_prompt=hint, client=http_client,
+                    )
                 else:
                     result = await mod.transcribe(
                         path, model, language, api_key, dict_entries, timeout,
@@ -1215,6 +1301,9 @@ async def transcribe_multi(
                 _with_timeout(
                     lambda c=cfg: run_one(c),
                     cfg.get("provider", "unknown"),
+                    timeout=_effective_stt_timeout(
+                        (cfg.get("provider") or "").strip().lower(), timeout
+                    ),
                     is_factory=True,
                 )
                 for cfg in provider_configs

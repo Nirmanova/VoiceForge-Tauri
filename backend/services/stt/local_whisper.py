@@ -1,8 +1,8 @@
 """
 Local Whisper STT via faster-whisper (CTranslate2).
 
-Expects 16-bit PCM mono WAV at 16 kHz (as produced by the audio_processor pipeline).
-No API key required. Optional dependency: pip install faster-whisper
+Reads the same audio path as cloud STT (e.g. WebM from the recorder); faster-whisper
+decodes via ffmpeg. Optional dependency: pip install faster-whisper
 """
 
 import asyncio

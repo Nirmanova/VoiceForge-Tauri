@@ -21,12 +21,11 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
+from config import APP_VERSION, VOICEFORGE_MKDTEMP_PREFIX
 from routers import health, stt, llm, context, history, corrections, snippets
 from services.hardware import get_device_config
 from services.llm.ollama import check_and_cache_ollama
 from state import set_backend_ready
-
-APP_VERSION = "1.0.0"
 
 
 def _load_models_sync() -> None:
@@ -50,24 +49,31 @@ def _load_models_sync() -> None:
 
 
 def _cleanup_stale_temp_files():
-    """Remove leftover temp audio files older than 1 hour on startup."""
+    """Remove leftover VoiceForge temp dirs older than 1 hour on startup.
+
+    Only deletes directories created with tempfile.mkdtemp(prefix=VOICEFORGE_MKDTEMP_PREFIX)
+    so we never remove other apps' UUID-shaped temp folders.
+    """
     import tempfile
     import time
+    import shutil
+
     temp_root = Path(tempfile.gettempdir())
     cutoff = time.time() - 3600
     count = 0
     for d in temp_root.iterdir():
         try:
-            if d.is_dir() and d.stat().st_mtime < cutoff:
-                # Only clean dirs that look like our temp dirs (uuid hex names)
-                if len(d.name) == 32 and all(c in "0123456789abcdef" for c in d.name):
-                    import shutil
-                    shutil.rmtree(d, ignore_errors=True)
-                    count += 1
+            if (
+                d.is_dir()
+                and d.name.startswith(VOICEFORGE_MKDTEMP_PREFIX)
+                and d.stat().st_mtime < cutoff
+            ):
+                shutil.rmtree(d, ignore_errors=True)
+                count += 1
         except OSError:
             pass
     if count:
-        logger.info("[VoiceForge] Cleaned up %d stale temp directories", count)
+        logger.info("[VoiceForge] Cleaned up %d stale VoiceForge temp directories", count)
 
 
 @asynccontextmanager
