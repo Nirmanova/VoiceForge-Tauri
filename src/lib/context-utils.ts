@@ -6,13 +6,13 @@
 import { useSettingsStore } from "@/stores/settings-store";
 import { analyzeContext } from "@/lib/api-client";
 import { buildContextPrefix } from "@/lib/context-prompt";
-import { isElectron, electronAPI } from "@/lib/electron";
+import { isNativeApp, nativeAPI } from "@/lib/native-api";
 
 export async function getContextPrefixIfEnabled(): Promise<string> {
   try {
     const s = useSettingsStore.getState();
-    if (!s.advancedSettings.enableContext || !isElectron()) return "";
-    const ctx = await electronAPI()?.getLastContext?.();
+    if (!s.advancedSettings.enableContext || !isNativeApp()) return "";
+    const ctx = await nativeAPI()?.getLastContext?.();
     if (!ctx) return "";
     // Need at least app (from desktopCapturer) or focusedField (Windows UI Automation)
     const hasApp = !!ctx.app;

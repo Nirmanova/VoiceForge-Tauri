@@ -1,6 +1,13 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
-import type { Mode, DictionaryEntry, ApiKeys, AudioSettings, AdvancedSettings, WindowModeRule } from "@/types";
+import type {
+  Mode,
+  DictionaryEntry,
+  ApiKeys,
+  AudioSettings,
+  AdvancedSettings,
+  HotkeysConfig,
+} from "@/types";
 import { DEFAULT_MODES, GROQ_DEFAULT_LLM_MODEL, BUILTIN_MODE_IDS } from "@/lib/constants";
 
 export const DEFAULT_ACCENT_NORMALIZATION_PROMPT = `STEP 1 — ACCENT CORRECTION (apply before anything else):
@@ -39,13 +46,15 @@ export interface ExtraSTTProvider {
   language: string;
 }
 
-interface Hotkeys {
-  toggleRecording: string;
-  cycleMode: string;
-  reprocess: string;
-  toggleDualSTT: string;
-  cancelRecording: string;
-}
+export type HotkeyAcceleratorKey =
+  | "toggleRecording"
+  | "cycleMode"
+  | "reprocess"
+  | "toggleDualSTT"
+  | "cancelRecording"
+  | "quickCorrect"
+  | "commandMode"
+;
 
 interface SettingsState {
   apiKeys: ApiKeys;
@@ -59,7 +68,7 @@ interface SettingsState {
   dictionary: DictionaryEntry[];
   audioSettings: AudioSettings;
   advancedSettings: AdvancedSettings;
-  hotkeys: Hotkeys;
+  hotkeys: HotkeysConfig;
   historyLimit: number;
   historyRetentionDays: number;  // 0=Forever, 7/30/90=delete after N days
   saveAudioInHistory: boolean;
@@ -69,23 +78,29 @@ interface SettingsState {
   secondarySTTModel: string;
   secondarySTTLanguage: string;
   extraSTTProviders: ExtraSTTProvider[];
-  windowModeRules: WindowModeRule[];
   /** Audio feedback: play tones on recording start/stop/completion */
   audioFeedbackEnabled: boolean;
 
+  /** Command mode: STT/LLM (independent from main transcription) */
+  commandSttProvider: string;
+  commandSttModel: string;
+  commandSttLanguage: string;
+  commandLlmProvider: string;
+  commandLlmModel: string;
+
   /** PRISM profile: custom system prompt for LLM */
   userSystemPrompt: string;
+  /** Extra PRISM system instructions (appendix in backend prism.py) */
+  prismInstructions: string;
   /** PRISM domain: accounts_audit | banking | medical | code | architecture | general */
   selectedDomain: string;
   /** PRISM: enable post-processing (corrections, formatting, mode) */
   postProcessingEnabled: boolean;
-  /** Local Whisper model size: tiny | base | small | medium | large-v3 */
-  localWhisperSize: string;
 
   setUserSystemPrompt: (prompt: string) => void;
+  setPrismInstructions: (text: string) => void;
   setSelectedDomain: (domain: string) => void;
   setPostProcessingEnabled: (enabled: boolean) => void;
-  setLocalWhisperSize: (size: string) => void;
 
   setApiKey: (provider: keyof ApiKeys, key: string) => void;
   setSTTProvider: (provider: string) => void;
@@ -104,7 +119,8 @@ interface SettingsState {
   importDictionary: (entries: DictionaryEntry[]) => void;
   setAudioSettings: (settings: Partial<AudioSettings>) => void;
   setAdvancedSettings: (settings: Partial<AdvancedSettings>) => void;
-  setHotkey: (action: keyof Hotkeys, hotkey: string) => void;
+  setHotkey: (action: HotkeyAcceleratorKey, hotkey: string) => void;
+  setRecordingTriggerMode: (mode: "toggle" | "hold") => void;
   setHistoryLimit: (limit: number) => void;
   setHistoryRetentionDays: (days: number) => void;
   setSaveAudioInHistory: (save: boolean) => void;
@@ -118,9 +134,13 @@ interface SettingsState {
   removeExtraSTTProvider: (id: string) => void;
   updateExtraSTTProvider: (id: string, updates: Partial<ExtraSTTProvider>) => void;
   setAudioFeedbackEnabled: (enabled: boolean) => void;
-  addWindowModeRule: (rule: WindowModeRule) => void;
-  updateWindowModeRule: (id: string, updates: Partial<WindowModeRule>) => void;
-  deleteWindowModeRule: (id: string) => void;
+
+  setCommandSttProvider: (provider: string) => void;
+  setCommandSttModel: (model: string) => void;
+  setCommandSttLanguage: (language: string) => void;
+  setCommandLlmProvider: (provider: string) => void;
+  setCommandLlmModel: (model: string) => void;
+
 }
 
 export const useSettingsStore = create<SettingsState>()(
@@ -134,10 +154,9 @@ export const useSettingsStore = create<SettingsState>()(
         groq: "",
         anthropic: "",
         assemblyai: "",
-        local_whisper: "",
-        indic_whisper: "",
         ollama: "",
         deepgram: "",
+        perplexity: "",
       },
       sttProvider: "openai",
       sttModel: "whisper-1",
@@ -167,8 +186,21 @@ export const useSettingsStore = create<SettingsState>()(
         sttHintPrompt: "",
         accentNormalizationEnabled: false,
         accentNormalizationPrompt: DEFAULT_ACCENT_NORMALIZATION_PROMPT,
-        indianFormatEnabled: true,
         correctionPromoteThreshold: 3,
+        requirePipelineReady: true,
+        dualSttPrimaryOnly: false,
+        prismFlags: {
+          prismInstructions: true,
+          domainVocabulary: true,
+          customVocabulary: true,
+          learnedCorrections: true,
+          userProfile: true,
+          screenContext: true,
+          screenshot: true,
+          outputMode: true,
+          singlePassPrism: false,
+        },
+        micPreWarmSeconds: 30,
       },
       hotkeys: {
         toggleRecording: "Ctrl+Shift+9",
@@ -176,6 +208,9 @@ export const useSettingsStore = create<SettingsState>()(
         reprocess: "Ctrl+Shift+8",
         toggleDualSTT: "Ctrl+Shift+6",
         cancelRecording: "Esc",
+        recordingTriggerMode: "toggle",
+        quickCorrect: "",
+        commandMode: "",
       },
       historyLimit: 50,
       historyRetentionDays: 0,  // 0=Forever, 7/30/90=delete after N days
@@ -186,18 +221,23 @@ export const useSettingsStore = create<SettingsState>()(
       secondarySTTModel: "saaras:v3",
       secondarySTTLanguage: "en-IN",
       extraSTTProviders: [],
-      windowModeRules: [],
       audioFeedbackEnabled: true,
 
+      commandSttProvider: "openai",
+      commandSttModel: "whisper-1",
+      commandSttLanguage: "en",
+      commandLlmProvider: "groq",
+      commandLlmModel: GROQ_DEFAULT_LLM_MODEL,
+
       userSystemPrompt: "",
+      prismInstructions: "",
       selectedDomain: "general",
       postProcessingEnabled: true,
-      localWhisperSize: "base",
 
       setUserSystemPrompt: (userSystemPrompt) => set({ userSystemPrompt }),
+      setPrismInstructions: (prismInstructions) => set({ prismInstructions }),
       setSelectedDomain: (selectedDomain) => set({ selectedDomain }),
       setPostProcessingEnabled: (postProcessingEnabled) => set({ postProcessingEnabled }),
-      setLocalWhisperSize: (localWhisperSize) => set({ localWhisperSize }),
 
       setApiKey: (provider, key) =>
         set((s) => ({ apiKeys: { ...s.apiKeys, [provider]: key } })),
@@ -205,7 +245,7 @@ export const useSettingsStore = create<SettingsState>()(
         const currentSecondary = get().secondarySTTProvider;
         const updates: Partial<SettingsState> = { sttProvider: provider };
         if (currentSecondary === provider) {
-          const alternatives = ["sarvam", "openai", "elevenlabs", "gemini", "groq", "assemblyai", "deepgram", "local_whisper", "indic_whisper"].filter(p => p !== provider);
+          const alternatives = ["sarvam", "openai", "elevenlabs", "gemini", "groq", "assemblyai", "deepgram"].filter(p => p !== provider);
           updates.secondarySTTProvider = alternatives[0];
         }
         set(updates);
@@ -287,22 +327,19 @@ export const useSettingsStore = create<SettingsState>()(
           ),
         })),
       setAudioFeedbackEnabled: (audioFeedbackEnabled) => set({ audioFeedbackEnabled }),
-      addWindowModeRule: (rule) =>
-        set((s) => ({ windowModeRules: [...s.windowModeRules, rule] })),
-      updateWindowModeRule: (id, updates) =>
-        set((s) => ({
-          windowModeRules: s.windowModeRules.map((r) =>
-            r.id === id ? { ...r, ...updates } : r
-          ),
-        })),
-      deleteWindowModeRule: (id) =>
-        set((s) => ({
-          windowModeRules: s.windowModeRules.filter((r) => r.id !== id),
-        })),
+      setRecordingTriggerMode: (recordingTriggerMode) =>
+        set((s) => ({ hotkeys: { ...s.hotkeys, recordingTriggerMode } })),
+
+      setCommandSttProvider: (commandSttProvider) => set({ commandSttProvider }),
+      setCommandSttModel: (commandSttModel) => set({ commandSttModel }),
+      setCommandSttLanguage: (commandSttLanguage) => set({ commandSttLanguage }),
+      setCommandLlmProvider: (commandLlmProvider) => set({ commandLlmProvider }),
+      setCommandLlmModel: (commandLlmModel) => set({ commandLlmModel }),
+
     }),
     {
       name: "voiceforge-settings",
-      version: 25,
+      version: 32,
       partialize: (state) => {
         // eslint-disable-next-line @typescript-eslint/no-unused-vars
         const { apiKeys, ...rest } = state;
@@ -404,6 +441,28 @@ export const useSettingsStore = create<SettingsState>()(
           persistedState.postProcessingEnabled = persistedState.postProcessingEnabled ?? true;
           persistedState.localWhisperSize = persistedState.localWhisperSize ?? "base";
         }
+        if (version < 27) {
+          persistedState.prismInstructions = persistedState.prismInstructions ?? "";
+          delete (persistedState as { localWhisperSize?: string }).localWhisperSize;
+          const migrateProv = (p: string | undefined, fallback: string) => {
+            const x = (p || fallback).toLowerCase();
+            if (x === "local_whisper" || x === "indic_whisper") return fallback;
+            return p || fallback;
+          };
+          persistedState.sttProvider = migrateProv(persistedState.sttProvider, "openai");
+          persistedState.secondarySTTProvider = migrateProv(
+            persistedState.secondarySTTProvider,
+            "sarvam",
+          );
+          const extras = (persistedState as { extraSTTProviders?: ExtraSTTProvider[] }).extraSTTProviders;
+          if (Array.isArray(extras)) {
+            (persistedState as { extraSTTProviders: ExtraSTTProvider[] }).extraSTTProviders = extras
+              .filter((e) => {
+                const pid = (e.provider || "").toLowerCase();
+                return pid !== "local_whisper" && pid !== "indic_whisper";
+              });
+          }
+        }
         if (version < 20) {
           // PRISM cleanup: remove VAD, diarization, notification on completion
           if (persistedState.audioSettings) delete persistedState.audioSettings.vadSensitivity;
@@ -502,12 +561,74 @@ export const useSettingsStore = create<SettingsState>()(
         if (version < 25) {
           persistedState.audioFeedbackEnabled = persistedState.audioFeedbackEnabled ?? true;
         }
+        if (version < 26) {
+          const adv = persistedState.advancedSettings ?? {};
+          adv.speechCleanup = adv.speechCleanup ?? "standard";
+          adv.requirePipelineReady = adv.requirePipelineReady ?? true;
+          adv.contextPacksEnabled = adv.contextPacksEnabled ?? false;
+          adv.dualSttPrimaryOnly = adv.dualSttPrimaryOnly ?? false;
+          persistedState.advancedSettings = adv;
+          const hk = persistedState.hotkeys ?? {};
+          hk.recordingTriggerMode = hk.recordingTriggerMode ?? "toggle";
+          hk.quickCorrect = hk.quickCorrect ?? "";
+          persistedState.hotkeys = hk;
+          persistedState.contextPackRules = persistedState.contextPackRules ?? [];
+        }
+        if (version < 28) {
+          // Remove window mode rules, context packs, speech cleanup, indian format
+          delete persistedState.windowModeRules;
+          delete persistedState.contextPackRules;
+          if (persistedState.advancedSettings) {
+            delete persistedState.advancedSettings.speechCleanup;
+            delete persistedState.advancedSettings.contextPacksEnabled;
+            delete persistedState.advancedSettings.indianFormatEnabled;
+          }
+        }
         if (version < 16) {
           const keys = persistedState.apiKeys;
           if (keys && typeof keys === "object") {
             (window as unknown as { __pendingKeytarMigration?: Record<string, string> }).__pendingKeytarMigration = keys;
           }
           delete persistedState.apiKeys;
+        }
+        if (version < 29) {
+          persistedState.hotkeys = persistedState.hotkeys ?? {};
+          persistedState.hotkeys.commandMode = persistedState.hotkeys.commandMode ?? "";
+        }
+        if (version < 30) {
+          const stt = persistedState.sttProvider ?? "openai";
+          const sttm = persistedState.sttModel ?? "whisper-1";
+          const sttl = persistedState.sttLanguage ?? "en";
+          const llm = persistedState.llmProvider ?? "groq";
+          const llmm = persistedState.llmModel ?? GROQ_DEFAULT_LLM_MODEL;
+          persistedState.commandSttProvider = persistedState.commandSttProvider ?? stt;
+          persistedState.commandSttModel = persistedState.commandSttModel ?? sttm;
+          persistedState.commandSttLanguage = persistedState.commandSttLanguage ?? sttl;
+          persistedState.commandLlmProvider = persistedState.commandLlmProvider ?? llm;
+          persistedState.commandLlmModel = persistedState.commandLlmModel ?? llmm;
+          persistedState.hotkeys = persistedState.hotkeys ?? {};
+        }
+        if (version < 31) {
+          persistedState.advancedSettings = persistedState.advancedSettings ?? {};
+          if (!persistedState.advancedSettings.prismFlags) {
+            persistedState.advancedSettings.prismFlags = {
+              prismInstructions: true,
+              domainVocabulary: true,
+              customVocabulary: true,
+              learnedCorrections: true,
+              userProfile: true,
+              screenContext: true,
+              screenshot: true,
+              outputMode: true,
+              singlePassPrism: false,
+            };
+          }
+        }
+        if (version < 32) {
+          persistedState.advancedSettings = persistedState.advancedSettings ?? {};
+          if (persistedState.advancedSettings.micPreWarmSeconds === undefined) {
+            persistedState.advancedSettings.micPreWarmSeconds = 30;
+          }
         }
         return persistedState;
       },

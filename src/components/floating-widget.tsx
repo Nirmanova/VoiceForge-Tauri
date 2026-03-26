@@ -13,18 +13,18 @@ import {
   transcribeDualStream,
   transcribeMulti,
   analyzeContext,
-  getApiBaseUrl,
   abortActiveRequest,
   isAbortError,
+  sendCommand,
   type MultiSTTProviderConfig,
   type TranscribeOptions,
-  getModelsStatus,
+  checkHealth,
 } from "@/lib/api-client";
 import { buildContextPrefix } from "@/lib/context-prompt";
-import { STT_PROVIDERS, LLM_PROVIDERS, PRISM_MODE_PROMPTS } from "@/lib/constants";
+import { STT_PROVIDERS, LLM_PROVIDERS, PRISM_MODE_PROMPTS, BUILTIN_MODE_IDS, DEFAULT_MODES } from "@/lib/constants";
 import { matchesHotkey } from "@/lib/hotkey";
 import { audioRefs, float32ChunksToWav } from "@/lib/audio-refs";
-import { isElectron, electronAPI } from "@/lib/electron";
+import { isNativeApp, nativeAPI } from "@/lib/native-api";
 import { Mic, Square, Settings, Copy, Check, RotateCcw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
@@ -35,12 +35,34 @@ import { extractCorrections } from "@/lib/correction-diff";
 import type { CorrectionSuggestion } from "@/types";
 import { RegenerateDialog, type RegenerateOptions } from "@/components/regenerate-dialog";
 
+/** True when STT will be followed by a PRISM LLM call (post-processing on + API key + not raw mode). */
+function willRunPrismPolish(opts: TranscribeOptions): boolean {
+  const mode = (opts.mode || "auto").toLowerCase();
+  if (mode === "raw") return false;
+  if (opts.postProcessing === false) return false;
+  return Boolean((opts.llmApiKey || "").trim());
+}
+
 let _recordingMutex = false;
 let _recordingMutexAt = 0; // timestamp when mutex was acquired
 const RECORDING_MUTEX_TIMEOUT_MS = 5000; // auto-clear stale mutex after 5s
 let _stopProcessingMutex = false;
 let _stopProcessingMutexAt = 0; // timestamp when mutex was acquired
+let _pendingStop = false; // true when stop event arrived before recording fully started
 const STOP_PROCESSING_MUTEX_TIMEOUT_MS = 15000; // auto-clear stale mutex after 15s
+
+/** Hide pill from the main window after success UI — avoids racing `finally` hide vs async `handleAutoCopy` re-showing the pill on WebView2. */
+let _pillHideTimer: ReturnType<typeof setTimeout> | null = null;
+const PILL_AUTO_HIDE_MS = 1500;
+
+function scheduleFloatingPillHide() {
+  if (!isNativeApp()) return;
+  if (_pillHideTimer) clearTimeout(_pillHideTimer);
+  _pillHideTimer = setTimeout(() => {
+    _pillHideTimer = null;
+    nativeAPI()?.hidePill?.();
+  }, PILL_AUTO_HIDE_MS);
+}
 
 // ── Audio feedback tones (Web Audio API, no external files) ────────
 // Shared AudioContext singleton — created on-demand and auto-closed
@@ -147,13 +169,26 @@ function playCompletionChime() {
 // ── Pre-warm microphone + worklet for instant recording start ───────
 // After the first recording, we keep mic stream + AudioContext + worklet
 // loaded in the background so the next recording starts instantly.
-// Auto-teardown after 2 minutes of idle to save battery.
+// Auto-teardown after idle timeout (user-configurable, default 30s, 0 = disabled).
 const PCM_SAMPLE_RATE = 16000;
 let _warmStream: MediaStream | null = null;
 let _warmAudioCtx: AudioContext | null = null;
 let _warmWorkletReady = false;
 let _warmIdleTimer: ReturnType<typeof setTimeout> | null = null;
-const WARM_IDLE_TIMEOUT_MS = 120_000; // 2 minutes
+
+function _getWarmIdleTimeoutMs(): number {
+  const secs = useSettingsStore.getState().advancedSettings.micPreWarmSeconds ?? 30;
+  return secs * 1000;
+}
+
+/** Recent successful checkHealth — skip blocking gate when user starts again soon. */
+let _healthOkAt = 0;
+const HEALTH_CACHE_MS = 30_000;
+
+/** Called when App (or elsewhere) confirms backend is up — speeds first recording start. */
+export function markBackendHealthOk(): void {
+  _healthOkAt = Date.now();
+}
 
 function teardownWarmMic(): void {
   if (_warmStream) { _warmStream.getTracks().forEach(t => t.stop()); _warmStream = null; }
@@ -162,13 +197,20 @@ function teardownWarmMic(): void {
   _warmWorkletReady = false;
 }
 
-async function warmUpMicrophone(): Promise<void> {
+export async function warmUpMicrophone(): Promise<void> {
   try {
+    const timeoutMs = _getWarmIdleTimeoutMs();
+    // Pre-warming disabled (0 seconds) — tear down any existing warm refs
+    if (timeoutMs <= 0) {
+      teardownWarmMic();
+      return;
+    }
+
     // Don't re-warm if already warm and valid
     if (_warmStream?.active && _warmAudioCtx && _warmAudioCtx.state !== "closed" && _warmWorkletReady) {
       // Reset idle timer
       if (_warmIdleTimer) clearTimeout(_warmIdleTimer);
-      _warmIdleTimer = setTimeout(teardownWarmMic, WARM_IDLE_TIMEOUT_MS);
+      _warmIdleTimer = setTimeout(teardownWarmMic, timeoutMs);
       return;
     }
 
@@ -198,7 +240,7 @@ async function warmUpMicrophone(): Promise<void> {
 
     // Schedule auto-teardown after idle timeout
     if (_warmIdleTimer) clearTimeout(_warmIdleTimer);
-    _warmIdleTimer = setTimeout(teardownWarmMic, WARM_IDLE_TIMEOUT_MS);
+    _warmIdleTimer = setTimeout(teardownWarmMic, timeoutMs);
   } catch {
     // Non-fatal — cold path will be used instead
     _warmStream = null;
@@ -207,72 +249,55 @@ async function warmUpMicrophone(): Promise<void> {
   }
 }
 
-async function checkLocalWhisperAvailable(): Promise<boolean> {
-  try {
-    const apiBase = await getApiBaseUrl();
-    const res = await fetch(`${apiBase}/stt/models-status`, { method: "GET" });
-    if (!res.ok) return false;
-    const data = await res.json();
-    const models = (data?.local_whisper?.models ?? {}) as Record<string, { downloaded?: boolean }>;
-    return Object.values(models).some((m) => m?.downloaded === true);
-  } catch {
-    return false;
-  }
-}
-
-/** For local_whisper/indic_whisper: check model is downloaded. Throws if not. */
-async function ensureLocalProviderReady(provider: string, model?: string): Promise<void> {
-  if (provider !== "local_whisper" && provider !== "indic_whisper") return;
-  const data = await getModelsStatus();
-  if (provider === "local_whisper") {
-    const modelId = model || useSettingsStore.getState().localWhisperSize || "base";
-    const models = data.local_whisper?.models ?? {};
-    const entry = models[modelId];
-    if (!entry?.downloaded) {
-      throw new Error(`Local Whisper model "${modelId}" not downloaded. Go to Settings > Profile to download.`);
-    }
-  } else {
-    const downloaded = data.indic_whisper?.downloaded ?? false;
-    if (!downloaded) {
-      throw new Error("IndicWhisper model not downloaded. Go to Settings > Profile to download.");
-    }
-  }
-}
-
-async function transcribeLocal(audioBlob: Blob): Promise<{ transcript: string }> {
-  const s = useSettingsStore.getState();
-  const opts = await getPrismOptions();
-  opts.skipAbort = true; // Don't abort the in-flight cloud request
-  const result = await transcribe(
-    audioBlob,
-    "local_whisper",
-    s.localWhisperSize || "base",
-    "auto",
-    "",
-    [],
-    30,
-    s.advancedSettings.sttHintPrompt ?? "",
-    opts,
-  );
-  return { transcript: result.transcript };
-}
-
 async function getPrismOptions(): Promise<TranscribeOptions> {
   const s = useSettingsStore.getState();
-  const ctx = isElectron() ? await electronAPI()?.getLastContext?.() : null;
+  const ctx = isNativeApp() ? await nativeAPI()?.getLastContext?.() : null;
   const llmProv = LLM_PROVIDERS.find((p) => p.id === s.llmProvider);
   const llmApiKey = llmProv ? (s.apiKeys[llmProv.apiKeyName as keyof typeof s.apiKeys] || "") : "";
-  const validModeIds = new Set(["auto", "dictation", "email", "chat", "code", "raw"]);
-  const mode = validModeIds.has(s.selectedModeId?.toLowerCase() ?? "") ? s.selectedModeId : "auto";
+  const mid = (s.selectedModeId || "auto").toLowerCase();
+  const selectedMode = s.modes.find((m) => m.id === s.selectedModeId)
+    ?? DEFAULT_MODES.find((m) => m.id === s.selectedModeId);
+  let mode: string;
+  if (mid === "raw") {
+    mode = "raw";
+  } else if (mid === "auto") {
+    mode = "auto";
+  } else if (BUILTIN_MODE_IDS.includes(mid as (typeof BUILTIN_MODE_IDS)[number])) {
+    mode = mid;
+  } else {
+    mode = "custom";
+  }
+  const modePromptFromStore = (selectedMode?.systemPrompt || "").trim();
+  const modeSystemPrompt =
+    mode === "auto" || mode === "raw"
+      ? ""
+      : modePromptFromStore || PRISM_MODE_PROMPTS[mid] || "";
+  if (mode === "custom" && !modeSystemPrompt) {
+    console.warn("[VoiceForge] Custom mode selected but no system prompt found. Mode ID:", s.selectedModeId);
+  }
+
+  const flags = s.advancedSettings.prismFlags;
+  const screenContext: Record<string, unknown> = {};
+  if (ctx) {
+    if (ctx.app) screenContext.app = ctx.app;
+    // Suppress screenshot at frontend level when flag is off (avoids sending large base64)
+    if (ctx.screen && flags?.screenshot !== false) screenContext.screen = ctx.screen;
+    if (ctx.focusedField) screenContext.focusedField = ctx.focusedField;
+    screenContext.capturedAt = ctx.capturedAt;
+  }
   return {
     userSystemPrompt: s.userSystemPrompt,
+    prismInstructions: s.prismInstructions,
+    modeSystemPrompt,
     domain: s.selectedDomain,
-    screenContext: ctx ?? undefined,
+    screenContext,
     postProcessing: s.postProcessingEnabled,
     llmProvider: s.llmProvider,
     llmModel: s.llmModel,
     llmApiKey: llmApiKey || undefined,
     mode,
+    dualSttPrimaryOnly: Boolean(s.advancedSettings.dualSttPrimaryOnly),
+    prismFlags: flags,
   };
 }
 
@@ -285,9 +310,9 @@ async function getContextPrefixIfEnabled(sttLanguage?: string): Promise<string> 
   try {
     const s = useSettingsStore.getState();
     if (!s.advancedSettings.enableContext) return "";
-    if (!isElectron()) return "";
+    if (!isNativeApp()) return "";
 
-    const ctx = await electronAPI()?.getLastContext?.();
+    const ctx = await nativeAPI()?.getLastContext?.();
     if (!ctx?.app) return "";
 
     const lang = sttLanguage ?? s.sttLanguage;
@@ -341,8 +366,13 @@ export function FloatingWidget({ onOpenSettings, regenerateEntry, onRegenerateEn
   const MAX_UPLOAD_SIZE = 100 * 1024 * 1024; // 100MB
   const recordingStartFocusRef = useRef<number>(0);
   const shouldAutoPasteRef = useRef<boolean>(false);
-  const cloudResultReceivedRef = useRef<boolean>(false);
-  const overriddenModeRef = useRef<string | null>(null);
+  /** Clipboard text for quick-correction flow (set from recording:start payload). */
+  const voiceCorrectionOriginalRef = useRef<string | null>(null);
+  /** Raw pasted at cursor before PRISM finishes; upgraded with Ctrl+Z + paste when polish returns. */
+  const optimisticPasteSessionRef = useRef<{ active: boolean; raw: string }>({
+    active: false,
+    raw: "",
+  });
   const originalTextRef = useRef<string>("");
   const [copied, setCopied] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
@@ -351,16 +381,101 @@ export function FloatingWidget({ onOpenSettings, regenerateEntry, onRegenerateEn
   const [regenerateDialogOpen, setRegenerateDialogOpen] = useState(false);
   const [regenerateFromEntry, setRegenerateFromEntry] = useState<import("@/types").HistoryEntry | null>(null);
 
+  async function applyVoiceCorrectionIfNeeded(spokenRaw: string, polished: string): Promise<string> {
+    const original = voiceCorrectionOriginalRef.current;
+    if (original == null || !original.trim()) return polished;
+    voiceCorrectionOriginalRef.current = null;
+    const s = useSettingsStore.getState();
+    const llmProv = LLM_PROVIDERS.find((p) => p.id === s.llmProvider);
+    const apiKey = llmProv ? (s.apiKeys[llmProv.apiKeyName as keyof typeof s.apiKeys] || "") : "";
+    if (!apiKey.trim()) {
+      toast.warning("Add an LLM API key in Settings to use quick correction.");
+      return polished;
+    }
+    const llmTimeout = s.advancedSettings.llmTimeout ?? s.advancedSettings.requestTimeout;
+    const userMessage =
+      `ORIGINAL TEXT (from clipboard, to replace):\n"""\n${original}\n"""\n\n` +
+      `USER SPOKE (raw STT):\n"""\n${spokenRaw}\n"""\n\n` +
+      `POLISHED TRANSCRIPT (reference):\n"""\n${polished}\n"""\n\n` +
+      `Output ONLY the final text that should replace the original in the document. No quotes or explanation.`;
+    const system =
+      "You replace document text using spoken instructions. Prefer the polished transcript when it fixes unclear speech; " +
+      "use spoken content for names and numbers when they clearly correct the original. Output nothing but the replacement text.";
+    try {
+      if (isNativeApp()) nativeAPI()?.updatePillState?.({ state: "processing", step: "Correcting..." });
+      const result = await processWithLLM(
+        userMessage,
+        s.llmProvider,
+        s.llmModel,
+        system,
+        apiKey,
+        s.dictionary,
+        llmTimeout,
+      );
+      const out = result.processed_text?.trim();
+      return out || polished;
+    } catch (e) {
+      console.error(e);
+      toast.error("Quick correction failed; using transcript as-is.");
+      return polished;
+    }
+  }
+
+  async function tryOptimisticPasteAtCursor(raw: string): Promise<boolean> {
+    if (!isNativeApp() || !raw.trim()) return false;
+    const api = nativeAPI();
+    if (!api?.pasteAtCursor) return false;
+    const autoPasteMode = (await api.getSetting?.("desktop:autoPaste")) as string | undefined;
+    if (autoPasteMode === "clipboard" || !shouldAutoPasteRef.current) return false;
+    const { autoCopyToClipboard } = useSettingsStore.getState();
+    try {
+      const r = await api.pasteAtCursor(raw, autoCopyToClipboard, "optimistic");
+      return Boolean(r?.success);
+    } catch {
+      return false;
+    }
+  }
+
+  async function tryUpgradePolishedPaste(polished: string): Promise<boolean> {
+    if (!isNativeApp() || !polished.trim()) return false;
+    const api = nativeAPI();
+    if (!api?.pasteAtCursor) return false;
+    const autoPasteMode = (await api.getSetting?.("desktop:autoPaste")) as string | undefined;
+    if (autoPasteMode === "clipboard" || !shouldAutoPasteRef.current) return false;
+    const { autoCopyToClipboard } = useSettingsStore.getState();
+    try {
+      const r = await api.pasteAtCursor(polished, autoCopyToClipboard, "upgrade");
+      return Boolean(r?.success);
+    } catch {
+      return false;
+    }
+  }
+
+  async function finishElectronPasteFeedback(text: string) {
+    if (!isNativeApp()) return;
+    const api = nativeAPI();
+    try {
+      await api?.updatePillState?.({
+        state: "done",
+        text: text.slice(0, 40) + (text.length > 40 ? "..." : ""),
+      });
+    } catch {
+      /* ignore */
+    }
+    if (useSettingsStore.getState().audioFeedbackEnabled) playCompletionChime();
+    scheduleFloatingPillHide();
+  }
+
   useEffect(() => {
-    if (isElectron()) {
-      electronAPI()?.setRecordingState?.(recordingState === "recording");
+    if (isNativeApp()) {
+      nativeAPI()?.setRecordingState?.(recordingState === "recording");
     }
   }, [recordingState]);
 
   useEffect(() => {
-    if (isElectron()) {
+    if (isNativeApp()) {
       const { enableContext, contextLevel } = useSettingsStore.getState().advancedSettings;
-      electronAPI()?.updateContextSettings?.({ enabled: enableContext, level: contextLevel });
+      nativeAPI()?.updateContextSettings?.({ enabled: enableContext, level: contextLevel });
     }
   }, [settings.advancedSettings.enableContext, settings.advancedSettings.contextLevel]);
 
@@ -369,8 +484,8 @@ export function FloatingWidget({ onOpenSettings, regenerateEntry, onRegenerateEn
     recStore.setRawTranscript(regenerateEntry.rawTranscript);
     recStore.setProcessedText(regenerateEntry.processedText);
     recStore.setState("done");
-    if (regenerateEntry.audio_file_path && isElectron()) {
-      electronAPI()?.readAudioFile?.(regenerateEntry.audio_file_path).then((buf) => {
+    if (regenerateEntry.audio_file_path && isNativeApp()) {
+      nativeAPI()?.readAudioFile?.(regenerateEntry.audio_file_path).then((buf) => {
         recStore.setAudioBlob(new Blob([buf], { type: "audio/wav" }));
       }).catch(() => { /* non-fatal */ });
     }
@@ -382,6 +497,9 @@ export function FloatingWidget({ onOpenSettings, regenerateEntry, onRegenerateEn
   const startRecording = useCallback(async (fromHotkeyExternal?: boolean) => {
     setIsEditing(false);
     setPendingCorrections([]);
+    // Cancel any pending pill-hide timer from a previous recording cycle
+    // so it doesn't fire mid-recording and hide the pill prematurely.
+    if (_pillHideTimer) { clearTimeout(_pillHideTimer); _pillHideTimer = null; }
     // Auto-clear stale mutex (safety: if a previous start got stuck)
     if (_recordingMutex && Date.now() - _recordingMutexAt > RECORDING_MUTEX_TIMEOUT_MS) {
       console.warn("[VoiceForge] Recording mutex was stale (acquired %dms ago), clearing", Date.now() - _recordingMutexAt);
@@ -390,6 +508,22 @@ export function FloatingWidget({ onOpenSettings, regenerateEntry, onRegenerateEn
     if (_recordingMutex) return;
     _recordingMutex = true;
     _recordingMutexAt = Date.now();
+    optimisticPasteSessionRef.current = { active: false, raw: "" };
+    const adv = useSettingsStore.getState().advancedSettings;
+    if (adv.requirePipelineReady !== false) {
+      const now = Date.now();
+      if (now - _healthOkAt >= HEALTH_CACHE_MS) {
+        try {
+          await checkHealth();
+          _healthOkAt = Date.now();
+        } catch {
+          _recordingMutex = false;
+          toast.error("Backend is not ready. Wait for VoiceForge to finish starting.");
+          recStore.setError("Backend unavailable");
+          return;
+        }
+      }
+    }
     // When called from Electron IPC hotkey, the tone was already played
     // in onStart before any async work. For in-window triggers (button
     // click, renderer keyboard shortcut), play it here.
@@ -464,6 +598,13 @@ export function FloatingWidget({ onOpenSettings, regenerateEntry, onRegenerateEn
       recStore.setState("recording");
       _recordingMutex = false;
 
+      // If stop event arrived while we were setting up, stop immediately
+      if (_pendingStop) {
+        _pendingStop = false;
+        stopRecordingRef.current?.();
+        return;
+      }
+
       // ── Real-time audio level → pill waveform ─────────────────────────
       try {
         audioCtxRef.current = audioContext;
@@ -488,8 +629,8 @@ export function FloatingWidget({ onOpenSettings, regenerateEntry, onRegenerateEn
           }
           const rms = Math.sqrt(sumSq / dataArray.length);
           const level = Math.min(1, rms * 4);
-          if (isElectron()) {
-            electronAPI()?.updatePillState?.({ state: "recording", level });
+          if (isNativeApp()) {
+            nativeAPI()?.updatePillState?.({ state: "recording", level });
           }
           // Auto-stop on silence (Settings → Audio → Auto-stop on Silence)
           const { autoStopOnSilence, autoStopSeconds } = useSettingsStore.getState().audioSettings;
@@ -538,7 +679,6 @@ export function FloatingWidget({ onOpenSettings, regenerateEntry, onRegenerateEn
     _stopProcessingMutex = true;
     _stopProcessingMutexAt = Date.now();
     if (useSettingsStore.getState().audioFeedbackEnabled) playStopTone();
-    cloudResultReceivedRef.current = false;
 
     if (timerRef.current) {
       clearInterval(timerRef.current);
@@ -563,8 +703,8 @@ export function FloatingWidget({ onOpenSettings, regenerateEntry, onRegenerateEn
     }
 
     // 2. Wait one render quantum (~8ms at 16kHz) for worklet to flush
-    //    its final buffer via postMessage. 20ms gives comfortable margin.
-    await new Promise(resolve => setTimeout(resolve, 20));
+    //    its final buffer via postMessage. 5ms is usually enough fast-path.
+    await new Promise(resolve => setTimeout(resolve, 5));
 
     // 3. Now safe to disconnect worklet and assemble WAV
     if (audioRefs.workletNode) {
@@ -596,7 +736,9 @@ export function FloatingWidget({ onOpenSettings, regenerateEntry, onRegenerateEn
 
     if (!audioBlob || audioBlob.size === 0) {
       recStore.setState("idle");
-      if (isElectron()) electronAPI()?.hidePill?.();
+      if (isNativeApp()) {
+        nativeAPI()?.hidePill?.();
+      }
       _stopProcessingMutex = false;
       return;
     }
@@ -615,11 +757,69 @@ export function FloatingWidget({ onOpenSettings, regenerateEntry, onRegenerateEn
     // still pick up the user's current mode, provider, and API keys.
     const s = useSettingsStore.getState();
 
+
+
+    // ==================== COMMAND MODE PATH ====================
+    if (useRecordingStore.getState().mode === "command") {
+      try {
+        if (isNativeApp()) nativeAPI()?.updatePillState?.({ state: "processing", step: "Command...", mode: "command" });
+        recStore.setState("transcribing");
+
+        const sttProvider = STT_PROVIDERS.find((p) => p.id === s.commandSttProvider);
+        const sttApiKey = s.apiKeys[(sttProvider?.apiKeyName ?? "") as keyof typeof s.apiKeys] || "";
+        const llmProv = LLM_PROVIDERS.find((p) => p.id === s.commandLlmProvider);
+        const llmApiKey = llmProv ? (s.apiKeys[llmProv.apiKeyName as keyof typeof s.apiKeys] || "") : "";
+        const targetText = useRecordingStore.getState().targetText;
+
+        const commandResult = await sendCommand(
+          audioBlob,
+          targetText,
+          "",  // app_context — could be enriched later
+          s.commandSttProvider,
+          s.commandSttModel,
+          s.commandSttLanguage,
+          sttApiKey,
+          s.commandLlmProvider,
+          s.commandLlmModel,
+          llmApiKey,
+        );
+
+        if (!commandResult.success) {
+          throw new Error(commandResult.error || "Command processing failed");
+        }
+
+        recStore.setRawTranscript(commandResult.command);
+        recStore.setProcessedText(commandResult.result);
+        recStore.setState("done");
+
+        toast.success(`Command: "${commandResult.command.slice(0, 50)}"`);
+        await handleAutoCopy(commandResult.result);
+      } catch (err: any) {
+        const msg = err.message || "Command mode failed";
+        console.error("[VoiceForge] Command mode failed:", err);
+        recStore.setError(msg);
+        toast.error(msg);
+        if (isNativeApp()) nativeAPI()?.updatePillState?.({ state: "error", message: msg });
+      } finally {
+        // Always reset mode back to dictation so the next hotkey press
+        // starts clean (mirrors the ask-mode path which also resets).
+        recStore.setMode("dictation");
+        if (levelIntervalRef.current) {
+          clearInterval(levelIntervalRef.current);
+          levelIntervalRef.current = null;
+        }
+        audioCtxRef.current = null;
+        _stopProcessingMutex = false;
+        _recordingMutex = false;
+      }
+      return;
+    }
+
     try {
-      if (isElectron()) electronAPI()?.updatePillState?.({ state: "processing", step: "Transcribing..." });
+      if (isNativeApp()) nativeAPI()?.updatePillState?.({ state: "processing", step: "Transcribing..." });
       // ==================== DUAL STT PATH ====================
       if (s.dualSTTEnabled) {
-        if (isElectron()) electronAPI()?.updatePillState?.({ state: "processing", step: "Transcribing..." });
+        if (isNativeApp()) nativeAPI()?.updatePillState?.({ state: "processing", step: "Transcribing..." });
         recStore.setState("transcribing");
 
         const primarySTT = STT_PROVIDERS.find((p) => p.id === s.sttProvider);
@@ -631,14 +831,11 @@ export function FloatingWidget({ onOpenSettings, regenerateEntry, onRegenerateEn
         const secondaryApiKey = s.apiKeys[secondaryApiKeyName] || "";
 
         if (primarySTT?.requiresApiKey && !primaryApiKey) {
-          throw new Error(`No API key for ${primarySTT?.name}. Go to Settings > API Keys.`);
+          throw new Error(`No API key for ${primarySTT?.name}. Go to Settings → Providers.`);
         }
         if (secondarySTT?.requiresApiKey && !secondaryApiKey) {
-          throw new Error(`No API key for ${secondarySTT?.name}. Go to Settings > API Keys.`);
+          throw new Error(`No API key for ${secondarySTT?.name}. Go to Settings → Providers.`);
         }
-        await ensureLocalProviderReady(s.sttProvider, s.sttModel);
-        await ensureLocalProviderReady(s.secondarySTTProvider, s.secondarySTTModel);
-
         const sttTimeout = s.advancedSettings.sttTimeout ?? s.advancedSettings.requestTimeout;
 
         // ═══════════════════════════════════════════════════════════════════
@@ -647,13 +844,12 @@ export function FloatingWidget({ onOpenSettings, regenerateEntry, onRegenerateEn
         if (s.extraSTTProviders && s.extraSTTProviders.length > 0) {
           for (const extra of s.extraSTTProviders) {
             const def = STT_PROVIDERS.find((p) => p.id === extra.provider);
-            if (def?.requiresApiKey) {
-              const key = s.apiKeys[def.apiKeyName as keyof typeof s.apiKeys] || "";
-              if (!key) {
-                throw new Error(`No API key for ${def?.name || extra.provider}. Go to Settings > API Keys.`);
-              }
-            } else {
-              await ensureLocalProviderReady(extra.provider, extra.model);
+            if (!def?.requiresApiKey) {
+              throw new Error(`Unsupported STT provider: ${extra.provider}. Use Settings → Providers.`);
+            }
+            const key = s.apiKeys[def.apiKeyName as keyof typeof s.apiKeys] || "";
+            if (!key) {
+              throw new Error(`No API key for ${def.name}. Go to Settings → Providers.`);
             }
           }
 
@@ -701,7 +897,7 @@ export function FloatingWidget({ onOpenSettings, regenerateEntry, onRegenerateEn
             throw new Error("All STT providers failed.");
           }
 
-          const mergedTranscript = multiResult.merged_transcript ?? "";
+          let mergedTranscript = multiResult.merged_transcript ?? "";
           if (!mergedTranscript.trim()) {
             throw new Error("No merged transcript from providers.");
           }
@@ -709,11 +905,13 @@ export function FloatingWidget({ onOpenSettings, regenerateEntry, onRegenerateEn
           const primaryResult = multiResult.results.find((r) => r.provider === s.sttProvider);
           const usedResult = primaryResult?.transcript ? primaryResult : successful[0];
           const usedConfig = providerConfigs.find((c) => c.provider === usedResult.provider);
+          mergedTranscript = await applyVoiceCorrectionIfNeeded(usedResult.transcript, mergedTranscript);
           recStore.setRawTranscript(usedResult.transcript);
           recStore.setProcessedText(mergedTranscript);
           recStore.setLastSTT(usedResult.provider, usedConfig?.model ?? "", usedConfig?.language ?? "", usedResult.speech_model_used);
           recStore.setState("done");
           addHistoryEntry(usedResult.transcript, mergedTranscript);
+          recStore.setLastDictationOutput(mergedTranscript);
           await handleAutoCopy(mergedTranscript);
           toast.success("Multi-STT complete!");
           return;
@@ -750,10 +948,10 @@ export function FloatingWidget({ onOpenSettings, regenerateEntry, onRegenerateEn
             recStore.setRawTranscript(raw);
             recStore.setProcessedText(raw);
             recStore.setIsDraft(true);
-            recStore.setState("done");
+            recStore.setState(willRunPrismPolish(prismOpts) ? "processing" : "done");
             if (meta.speakers?.length) recStore.setSpeakers(meta.speakers);
             if (meta.confidence != null) recStore.setConfidence(meta.confidence);
-            if (isElectron()) electronAPI()?.updatePillState?.({ state: "processing", step: "Merging..." });
+            if (isNativeApp()) nativeAPI()?.updatePillState?.({ state: "processing", step: "Merging..." });
           },
           // onTranscribed: both providers done
           (primary, secondary, meta) => {
@@ -771,7 +969,7 @@ export function FloatingWidget({ onOpenSettings, regenerateEntry, onRegenerateEn
             }
           },
           // onComplete: final merged/polished transcript
-          (transcript) => {
+          async (transcript, _isRaw, mergeText) => {
             if (!transcript.trim()) {
               recStore.setError(
                 dualPrimaryError || dualSecondaryError
@@ -779,26 +977,30 @@ export function FloatingWidget({ onOpenSettings, regenerateEntry, onRegenerateEn
                   : "No speech detected. Try speaking clearly and avoid long pauses."
               );
               recStore.setState("idle");
+              if (isNativeApp()) nativeAPI()?.hidePill?.();
               return;
             }
-            recStore.setRawTranscript(dualPrimaryTranscript || dualSecondaryTranscript || transcript);
-            recStore.setProcessedText(transcript);
+            const rawCombined = dualPrimaryTranscript || dualSecondaryTranscript || transcript;
+            const finalText = await applyVoiceCorrectionIfNeeded(rawCombined, transcript);
+            recStore.setRawTranscript(rawCombined);
+            recStore.setProcessedText(finalText);
+            if (mergeText) recStore.setMergeText(mergeText);
             recStore.setIsDraft(false);
             // Read fresh settings — this callback fires seconds after s was captured
             const freshS = useSettingsStore.getState();
             recStore.setLastSTT(freshS.sttProvider, freshS.sttModel, freshS.sttLanguage);
             recStore.setState("done");
-            addHistoryEntry(dualPrimaryTranscript || dualSecondaryTranscript || transcript, transcript);
+            addHistoryEntry(rawCombined, finalText);
+            recStore.setLastDictationOutput(finalText);
             toast.success("Dual STT complete!");
-            if (isElectron()) electronAPI()?.updatePillState?.({ state: "done", message: "" });
-            handleAutoCopy(transcript).catch(console.error);
+            await handleAutoCopy(finalText);
           },
         );
         return;
       }
       // ==================== END DUAL STT PATH ====================
 
-      if (isElectron()) electronAPI()?.updatePillState?.({ state: "processing", step: "Transcribing..." });
+      if (isNativeApp()) nativeAPI()?.updatePillState?.({ state: "processing", step: "Transcribing..." });
       recStore.setState("transcribing");
 
       const sttProvider = STT_PROVIDERS.find((p) => p.id === s.sttProvider);
@@ -806,19 +1008,15 @@ export function FloatingWidget({ onOpenSettings, regenerateEntry, onRegenerateEn
       const sttApiKey = s.apiKeys[apiKeyName] || "";
 
       if (sttProvider?.requiresApiKey && !sttApiKey) {
-        throw new Error(`No API key set for ${sttProvider?.name || s.sttProvider}. Go to Settings > API Keys.`);
+        throw new Error(`No API key set for ${sttProvider?.name || s.sttProvider}. Go to Settings → Providers.`);
       }
-      await ensureLocalProviderReady(s.sttProvider, s.sttModel);
-
       const sttTimeout = s.advancedSettings.sttTimeout ?? s.advancedSettings.requestTimeout;
 
       const prismOpts = await getPrismOptions();
+      const polishAfterStt = willRunPrismPolish(prismOpts);
 
-      // Two-stage streaming transcription:
-      //   Stage 1 (onRaw)      — STT completes in ~0.5-2s: show raw text immediately as draft
-      //   Stage 2 (onComplete) — PRISM polishes in ~1-3s more: update silently, then paste
-      // The draft task (local Whisper) still runs in parallel and wins if it's faster than Stage 1.
-      const cloudTask = transcribeStream(
+      // Two-stage streaming: STT (onRaw) then PRISM (onComplete).
+      await transcribeStream(
         audioBlob,
         s.sttProvider,
         s.sttModel,
@@ -828,78 +1026,84 @@ export function FloatingWidget({ onOpenSettings, regenerateEntry, onRegenerateEn
         sttTimeout,
         s.advancedSettings.sttHintPrompt ?? "",
         prismOpts,
-        // onRaw: STT complete — show immediately as draft (locked, no paste yet)
+        // onRaw: STT complete — show immediately as draft; paste raw at cursor while PRISM runs (desktop)
         (raw, meta) => {
           if (!raw.trim()) return; // ignore empty (will error properly in onComplete)
-          cloudResultReceivedRef.current = true; // stops draftTask from overwriting
           recStore.setRawTranscript(raw);
           recStore.setProcessedText(raw);
           { const cs = useSettingsStore.getState(); recStore.setLastSTT(cs.sttProvider, cs.sttModel, cs.sttLanguage, meta.speechModelUsed); }
           if (meta.speakers?.length) recStore.setSpeakers(meta.speakers);
           if (meta.confidence != null) recStore.setConfidence(meta.confidence);
           recStore.setIsDraft(true);  // shows "Polishing..." badge, locks editing
-          recStore.setState("done");  // unhides the output area so user can read raw
-          if (isElectron()) electronAPI()?.updatePillState?.({ state: "processing", step: "Polishing..." });
+          // Stay in "processing" while PRISM runs so the widget shows a polish stage, not only the pill.
+          recStore.setState(polishAfterStt ? "processing" : "done");
+          if (isNativeApp()) nativeAPI()?.updatePillState?.({ state: "processing", step: "Polishing..." });
+          void (async () => {
+            if (!polishAfterStt) return;
+            const qc = voiceCorrectionOriginalRef.current;
+            if (qc != null && qc.trim() !== "") return;
+            const ok = await tryOptimisticPasteAtCursor(raw);
+            if (ok) optimisticPasteSessionRef.current = { active: true, raw };
+          })();
         },
         // onComplete: PRISM done — update to polished text, then paste/save
         async (transcript, _isRaw) => {
+          const sess = optimisticPasteSessionRef.current;
+          optimisticPasteSessionRef.current = { active: false, raw: "" };
           if (!transcript.trim()) {
             recStore.setError("No speech detected. Try speaking clearly and avoid long pauses.");
             recStore.setState("idle");
+            if (isNativeApp()) nativeAPI()?.hidePill?.();
             return;
           }
-          recStore.setProcessedText(transcript);
+          const raw = useRecordingStore.getState().rawTranscript || transcript;
+          const finalText = await applyVoiceCorrectionIfNeeded(raw, transcript);
+          recStore.setProcessedText(finalText);
           recStore.setIsDraft(false); // removes "Polishing..." badge, unlocks editing
-          addHistoryEntry(recStore.rawTranscript || transcript, transcript);
-          // Show completion feedback immediately — do NOT await clipboard/paste operations
-          // as they can block for 200–500ms and delay the user-visible "done" state.
+          addHistoryEntry(raw, finalText);
+          recStore.setLastDictationOutput(finalText);
+          recStore.setState("done");
           toast.success("Transcription complete!");
-          if (isElectron()) electronAPI()?.updatePillState?.({ state: "done", message: "" });
-          // Clipboard copy / cursor paste runs in the background as a side-effect.
-          handleAutoCopy(transcript).catch(console.error);
+
+          const usedOptimistic = sess.active && isNativeApp();
+
+          if (usedOptimistic) {
+            if (finalText !== sess.raw) {
+              const upgraded = await tryUpgradePolishedPaste(finalText);
+              if (!upgraded) {
+                toast.warning("Polished text is on the clipboard — paste to replace the draft if needed.");
+                try {
+                  await nativeAPI()?.writeToClipboard?.(finalText);
+                } catch {
+                  /* ignore */
+                }
+              }
+            }
+            await finishElectronPasteFeedback(finalText);
+            return;
+          }
+
+          await handleAutoCopy(finalText);
         },
       ).catch((err: any) => {
-        cloudResultReceivedRef.current = true;
+        optimisticPasteSessionRef.current = { active: false, raw: "" };
         recStore.setIsDraft(false);
         throw err;
       });
-
-      // Draft task: run local Whisper in parallel — shows a quick draft if it beats Stage 1
-      const draftTask =
-        s.sttProvider !== "local_whisper"
-          ? checkLocalWhisperAvailable().then((localModelAvailable) =>
-              localModelAvailable
-                ? transcribeLocal(audioBlob)
-                    .then(async (draftResult) => {
-                      if (cloudResultReceivedRef.current) return; // Stage 1 already arrived
-                      const t = draftResult.transcript?.trim() ?? "";
-                      if (!t) return;
-                      recStore.setRawTranscript(t);
-                      recStore.setProcessedText(t);
-                      recStore.setIsDraft(true);
-                      recStore.setState("done");
-                      // Don't addHistoryEntry or handleAutoCopy here — cloud task handles that on final result
-                    })
-                    .catch(() => {})
-                : Promise.resolve()
-            )
-          : Promise.resolve();
-
-      await Promise.all([cloudTask, draftTask]);
     } catch (err: any) {
       abortActiveRequest();
       if (isAbortError(err)) {
         console.warn("[VoiceForge] Request aborted:", err);
         recStore.setState("idle");
+        if (isNativeApp()) nativeAPI()?.hidePill?.();
         return;
       }
       const msg = err.message || "Processing failed";
       console.error("[VoiceForge] Transcription failed:", err);
       recStore.setError(msg);
       toast.error(msg);
-      if (isElectron()) electronAPI()?.updatePillState?.({ state: "error", message: msg });
+      if (isNativeApp()) nativeAPI()?.updatePillState?.({ state: "error", message: msg });
     } finally {
-      restoreOverriddenMode();
       if (levelIntervalRef.current) {
         clearInterval(levelIntervalRef.current);
         levelIntervalRef.current = null;
@@ -907,14 +1111,8 @@ export function FloatingWidget({ onOpenSettings, regenerateEntry, onRegenerateEn
       audioCtxRef.current = null;
       _stopProcessingMutex = false;
       _recordingMutex = false;
-      if (isElectron()) {
-        setTimeout(() => {
-          const currentState = useRecordingStore.getState().state;
-          if (currentState !== "error") {
-            electronAPI()?.hidePill?.();
-          }
-        }, 1800);
-      }
+      // Do not hide the pill here: it races async handleAutoCopy + updatePillState ("done"),
+      // which can reshow the WebView. Hide is scheduled from handleAutoCopy after success.
     }
   }, []);
 
@@ -930,49 +1128,51 @@ export function FloatingWidget({ onOpenSettings, regenerateEntry, onRegenerateEn
       return;
     }
 
-    if (isElectron()) {
-      const api = electronAPI();
-      const autoPasteMode = (await api?.getSetting?.("desktop:autoPaste")) as string | undefined;
-      const wantCursorPaste = autoPasteMode !== "clipboard"; // "cursor" or undefined = try paste
-      const shouldPaste = wantCursorPaste && shouldAutoPasteRef.current;
-      console.log("[VoiceForge] handleAutoCopy Electron path, shouldAutoPasteRef =", shouldAutoPasteRef.current, "autoPasteMode =", autoPasteMode, "autoCopyToClipboard =", autoCopyToClipboard);
-
-      if (shouldPaste && api?.pasteAtCursor) {
-        // Paste at cursor. Pass keepInClipboard=false when the user has opted out of
-        // auto-copy — the Rust side will snapshot and restore the previous clipboard
-        // content after the paste completes, so nothing is left behind.
-        // If the paste fails, Rust leaves the transcription text in clipboard as a fallback.
-        try {
-          const result = await api.pasteAtCursor(text, autoCopyToClipboard);
-          console.log("[VoiceForge] handleAutoCopy pasteAtCursor result", result);
-        } catch (pasteErr) {
-          console.error("[VoiceForge] handleAutoCopy pasteAtCursor threw", pasteErr);
-        }
-      } else if (autoCopyToClipboard) {
-        // No cursor paste, but user wants clipboard copy — write to clipboard only.
-        if (api?.writeToClipboard) {
-          try {
-            await api.writeToClipboard(text);
-          } catch (clipErr) {
-            console.warn("[VoiceForge] handleAutoCopy writeToClipboard failed", clipErr);
-          }
-        } else {
-          try {
-            await navigator.clipboard.writeText(text);
-          } catch (clipErr) {
-            console.warn("[VoiceForge] handleAutoCopy renderer clipboard failed", clipErr);
-          }
-        }
-      }
-      // If !shouldPaste && !autoCopyToClipboard: user explicitly wants neither — do nothing.
-
+    if (isNativeApp()) {
+      const api = nativeAPI();
       try {
-        await api?.updatePillState?.({ state: "done", text: text.slice(0, 40) + (text.length > 40 ? "..." : "") });
-      } catch {}
-      if (useSettingsStore.getState().audioFeedbackEnabled) playCompletionChime();
+        const autoPasteMode = (await api?.getSetting?.("desktop:autoPaste")) as string | undefined;
+        const wantCursorPaste = autoPasteMode !== "clipboard"; // "cursor" or undefined = try paste
+        const shouldPaste = wantCursorPaste && shouldAutoPasteRef.current;
+        console.log("[VoiceForge] handleAutoCopy Electron path, shouldAutoPasteRef =", shouldAutoPasteRef.current, "autoPasteMode =", autoPasteMode, "autoCopyToClipboard =", autoCopyToClipboard);
+
+        if (shouldPaste && api?.pasteAtCursor) {
+          try {
+            const result = await api.pasteAtCursor(text, autoCopyToClipboard);
+            console.log("[VoiceForge] handleAutoCopy pasteAtCursor result", result);
+          } catch (pasteErr) {
+            console.error("[VoiceForge] handleAutoCopy pasteAtCursor threw", pasteErr);
+          }
+        } else if (autoCopyToClipboard) {
+          if (api?.writeToClipboard) {
+            try {
+              await api.writeToClipboard(text);
+            } catch (clipErr) {
+              console.warn("[VoiceForge] handleAutoCopy writeToClipboard failed", clipErr);
+            }
+          } else {
+            try {
+              await navigator.clipboard.writeText(text);
+            } catch (clipErr) {
+              console.warn("[VoiceForge] handleAutoCopy renderer clipboard failed", clipErr);
+            }
+          }
+        }
+
+        try {
+          await api?.updatePillState?.({ state: "done", text: text.slice(0, 40) + (text.length > 40 ? "..." : "") });
+        } catch {}
+      } finally {
+        if (useSettingsStore.getState().audioFeedbackEnabled) playCompletionChime();
+        scheduleFloatingPillHide();
+      }
       return;
     }
 
+    if (!autoCopyToClipboard) {
+      if (useSettingsStore.getState().audioFeedbackEnabled) playCompletionChime();
+      return;
+    }
     try {
       await navigator.clipboard.writeText(text);
       if (useSettingsStore.getState().audioFeedbackEnabled) playCompletionChime();
@@ -1030,16 +1230,16 @@ export function FloatingWidget({ onOpenSettings, regenerateEntry, onRegenerateEn
       };
     }
 
-    if (saveAudioInHistory && state.audioBlob && isElectron()) {
+    if (saveAudioInHistory && state.audioBlob && isNativeApp()) {
       try {
         const buf = await state.audioBlob.arrayBuffer();
         const filename = `recording_${Date.now()}.webm`;
-        const filePath = await electronAPI()?.saveAudioFile(buf, filename);
+        const filePath = await nativeAPI()?.saveAudioFile(buf, filename);
         if (filePath) (entry as any).audio_file_path = filePath;
       } catch { /* non-fatal */ }
     }
 
-    if (isElectron()) {
+    if (isNativeApp()) {
       import("@/lib/api-client").then(({ addHistoryApi }) => {
         addHistoryApi({
           processed_text: processed,
@@ -1070,9 +1270,9 @@ export function FloatingWidget({ onOpenSettings, regenerateEntry, onRegenerateEn
     const storeState = useRecordingStore.getState();
     let { rawTranscript, audioBlob, lastSTTProvider, lastSTTModel, lastSTTLanguage } = storeState;
 
-    if (opts?.audioFilePath && isElectron()) {
+    if (opts?.audioFilePath && isNativeApp()) {
       try {
-        const buf = await electronAPI()!.readAudioFile!(opts.audioFilePath);
+        const buf = await nativeAPI()!.readAudioFile!(opts.audioFilePath);
         audioBlob = new Blob([buf], { type: "audio/wav" });
       } catch (err: any) {
         toast.error("Could not load audio: " + (err?.message || "Unknown error"));
@@ -1113,8 +1313,6 @@ export function FloatingWidget({ onOpenSettings, regenerateEntry, onRegenerateEn
         if (sttProv?.requiresApiKey && !sttApiKey) {
           throw new Error(`No API key for ${sttProv?.name || sttProvider}`);
         }
-        await ensureLocalProviderReady(sttProvider, sttModel);
-
         const prismOpts = await getPrismOptions();
         const sttResult = await transcribe(
           audioBlob,
@@ -1169,7 +1367,7 @@ export function FloatingWidget({ onOpenSettings, regenerateEntry, onRegenerateEn
       return;
     }
 
-    if (isElectron()) electronAPI()?.updatePillState?.({ state: "processing", step: "Optimising..." });
+    if (isNativeApp()) nativeAPI()?.updatePillState?.({ state: "processing", step: "Optimising..." });
     recStore.setState("processing");
 
     try {
@@ -1231,90 +1429,90 @@ export function FloatingWidget({ onOpenSettings, regenerateEntry, onRegenerateEn
     toast.info(`Mode: ${nextMode.icon} ${nextMode.name}`, { duration: 1500 });
   }, []);
 
-  const applyWindowModeRule = useCallback(async () => {
-    const { windowModeRules, selectedModeId } = useSettingsStore.getState();
-    if (!windowModeRules || windowModeRules.length === 0) return;
-
-    let appName = "";
-    let windowTitle = "";
-
-    if (isElectron()) {
-      try {
-        const ctx = await electronAPI()?.getLastContext?.();
-        if (ctx?.app) {
-          appName = (ctx.app.appName || "").toLowerCase();
-          windowTitle = (ctx.app.windowTitle || "").toLowerCase();
-        }
-      } catch {
-        return;
-      }
-    }
-
-    if (!appName && !windowTitle) return;
-
-    for (const rule of windowModeRules) {
-      if (!rule.enabled) continue;
-      const pattern = rule.appPattern.toLowerCase();
-      const haystack = appName + " " + windowTitle;
-
-      let matches = false;
-      if (rule.matchType === "contains") {
-        matches = haystack.includes(pattern);
-      } else if (rule.matchType === "exact") {
-        matches = appName === pattern || windowTitle === pattern;
-      } else if (rule.matchType === "startsWith") {
-        matches = appName.startsWith(pattern) || windowTitle.startsWith(pattern);
-      }
-
-      if (matches && rule.modeId !== selectedModeId) {
-        overriddenModeRef.current = selectedModeId;
-        useSettingsStore.getState().setSelectedMode(rule.modeId);
-        const modeName = useSettingsStore.getState().modes.find(m => m.id === rule.modeId)?.name;
-        if (modeName) {
-          toast.info(`Auto-mode: ${modeName}`, { duration: 2000, id: "auto-mode" });
-        }
-        return;
-      }
-    }
-  }, []);
-
-  const restoreOverriddenMode = useCallback(() => {
-    if (overriddenModeRef.current !== null) {
-      useSettingsStore.getState().setSelectedMode(overriddenModeRef.current);
-      overriddenModeRef.current = null;
-    }
-  }, []);
-
   useEffect(() => {
-    if (!isElectron()) return;
-    const api = electronAPI();
-    const onStart = async (wasFocused?: boolean) => {
+    if (!isNativeApp()) return;
+    const api = nativeAPI();
+    const onStart = async (payload?: unknown) => {
+      _pendingStop = false;
       const state = useRecordingStore.getState().state;
       if (state === "recording") return;
-      shouldAutoPasteRef.current = wasFocused === false;
+      let wasFocused = true;
+      let quickCorrection = false;
+      let isAskStart = false;
+      let isCommandStart = false;
+      if (typeof payload === "boolean") {
+        wasFocused = payload;
+        voiceCorrectionOriginalRef.current = null;
+      } else if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+        const o = payload as {
+          wasFocused?: boolean;
+          correctionOriginal?: string;
+          commandMode?: boolean;
+          askMode?: boolean;
+          targetText?: string;
+        };
+        if (typeof o.wasFocused === "boolean") wasFocused = o.wasFocused;
+        if (o.askMode) {
+          isAskStart = true;
+          recStore.reset();
+          recStore.setMode("ask");
+          voiceCorrectionOriginalRef.current = null;
+        } else if (o.commandMode) {
+          isCommandStart = true;
+          // Command Mode: set mode and target text, skip quick correction
+          recStore.reset();
+          recStore.setMode("command");
+          const capturedText = (typeof o.targetText === "string" && o.targetText.trim()) ? o.targetText.trim() : "";
+          recStore.setTargetText(capturedText || useRecordingStore.getState().lastDictationOutput || "");
+          voiceCorrectionOriginalRef.current = null;
+        } else if (typeof o.correctionOriginal === "string" && o.correctionOriginal.trim()) {
+          voiceCorrectionOriginalRef.current = o.correctionOriginal.trim();
+          quickCorrection = true;
+        } else {
+          voiceCorrectionOriginalRef.current = null;
+        }
+      } else {
+        voiceCorrectionOriginalRef.current = null;
+      }
+      // Reset store BEFORE reading mode so we never see stale state from a
+      // previous command/ask invocation.  Command and ask paths already called
+      // reset+setMode above, so the guard keeps their freshly-set mode intact.
+      if (!isCommandStart && !isAskStart) recStore.reset();
+      // Derive mode from the PAYLOAD flags, not from stale store state.
+      // This guarantees each hotkey press determines its own mode fresh.
+      const isCommandMode = isCommandStart;
+      const isAskMode = isAskStart;
+      // Auto-paste at cursor only when the target app likely has focus: global hotkey while
+      // VoiceForge main window was NOT focused (wasFocused === false), or quick-correction/command-mode.
+      // In-app recording keeps this false so we do not paste using a stale external HWND.
+      shouldAutoPasteRef.current = quickCorrection || isCommandMode || wasFocused === false;
       recordingStartFocusRef.current = Date.now();
-      recStore.reset();
       // Play start tone IMMEDIATELY on hotkey — before any async work.
       // This gives the user instant audible feedback.
       if (useSettingsStore.getState().audioFeedbackEnabled) playStartTone();
-      // Apply window mode rule in parallel — don't block recording start
-      if (wasFocused === false) {
-        applyWindowModeRule().catch(() => {});
+      if (isCommandMode) {
+        nativeAPI()?.updatePillState?.({ state: "recording", duration: 0, mode: "command" });
       }
       startRecording(wasFocused === false);
     };
     const onStop = () => {
-      if (useRecordingStore.getState().state === "recording") stopRecording();
+      if (useRecordingStore.getState().state === "recording") {
+        stopRecording();
+      } else {
+        _pendingStop = true;
+      }
     };
     const onCancel = () => {
       const state = useRecordingStore.getState().state;
       if (state === "transcribing" || state === "processing") {
+        voiceCorrectionOriginalRef.current = null;
         abortActiveRequest();
+        recStore.setMode("dictation");
         recStore.setState("cancelled");
         return;
       }
       if (state === "recording") {
-        restoreOverriddenMode();
+        voiceCorrectionOriginalRef.current = null;
         if (timerRef.current) {
           clearInterval(timerRef.current);
           timerRef.current = null;
@@ -1341,6 +1539,7 @@ export function FloatingWidget({ onOpenSettings, regenerateEntry, onRegenerateEn
           audioRefs.audioContext.close();
         }
         audioRefs.analyserNode = null;
+        recStore.setMode("dictation");
         recStore.setState("cancelled");
       }
     };
@@ -1348,7 +1547,7 @@ export function FloatingWidget({ onOpenSettings, regenerateEntry, onRegenerateEn
       cycleMode();
       const { modes, selectedModeId } = useSettingsStore.getState();
       const m = modes.find((x) => x.id === selectedModeId);
-      if (m) electronAPI()?.updatePillState?.({ state: "info", text: `Mode: ${m.name}` });
+      if (m) nativeAPI()?.updatePillState?.({ state: "info", text: `Mode: ${m.name}` });
     };
     const onReprocess = () => {
       console.log("[VoiceForge] Renderer received 'reprocess' IPC event");
@@ -1364,7 +1563,7 @@ export function FloatingWidget({ onOpenSettings, regenerateEntry, onRegenerateEn
     const onDualSTTToggle = () => {
       useSettingsStore.getState().toggleDualSTT();
       const enabled = useSettingsStore.getState().dualSTTEnabled;
-      electronAPI()?.updatePillState?.({ state: "info", text: enabled ? "Dual STT: ON" : "Dual STT: OFF" });
+      nativeAPI()?.updatePillState?.({ state: "info", text: enabled ? "Dual STT: ON" : "Dual STT: OFF" });
     };
     api?.on?.("recording:start", onStart as (...args: unknown[]) => void);
     api?.on?.("recording:stop", onStop as (...args: unknown[]) => void);
@@ -1380,17 +1579,24 @@ export function FloatingWidget({ onOpenSettings, regenerateEntry, onRegenerateEn
       api?.off?.("reprocess", onReprocess);
       api?.off?.("dualSTT:toggle", onDualSTTToggle);
     };
-  }, [startRecording, stopRecording, cycleMode, handleReprocess, applyWindowModeRule, restoreOverriddenMode, abortActiveRequest]);
+  }, [startRecording, stopRecording, cycleMode, handleReprocess, abortActiveRequest]);
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
+      if ((window as Window & { __VF_HOTKEY_CAPTURE_ACTIVE?: boolean }).__VF_HOTKEY_CAPTURE_ACTIVE) {
+        return;
+      }
       const hotkeys = useSettingsStore.getState().hotkeys;
 
       // Cancel recording: always process in renderer (Escape can't be a global shortcut in Electron)
       if (matchesHotkey(e, hotkeys.cancelRecording)) {
         e.preventDefault();
         abortActiveRequest();
-        const state = useRecordingStore.getState().state;
+        // Always reset mode to dictation on cancel — prevents stale mode
+        // from leaking into the next recording session.
+        if (curMode !== "dictation") {
+          useRecordingStore.getState().setMode("dictation");
+        }
         if (state === "recording") {
           if (timerRef.current) {
             clearInterval(timerRef.current);
@@ -1421,14 +1627,14 @@ export function FloatingWidget({ onOpenSettings, regenerateEntry, onRegenerateEn
             audioRefs.audioContext.close();
           }
           audioRefs.analyserNode = null;
-          restoreOverriddenMode();
           recStore.setState("cancelled");
+          if (isNativeApp()) nativeAPI()?.hidePill?.();
           setTimeout(() => recStore.setState("idle"), 1500);
         }
         return;
       }
 
-      if (isElectron()) return;
+      if (isNativeApp()) return;
       // Other hotkeys in Electron are handled by main process global shortcuts
 
       if (matchesHotkey(e, hotkeys.toggleRecording)) {
@@ -1731,6 +1937,7 @@ export function FloatingWidget({ onOpenSettings, regenerateEntry, onRegenerateEn
                   📋 Show pipeline stages
                 </summary>
                 <div className="mt-2 space-y-2">
+                  {/* RAW — Primary STT */}
                   {recStore.primaryTranscript && (
                     <div>
                       <span className="text-[10px] font-medium text-blue-400 uppercase tracking-wide">
@@ -1741,6 +1948,7 @@ export function FloatingWidget({ onOpenSettings, regenerateEntry, onRegenerateEn
                       </p>
                     </div>
                   )}
+                  {/* RAW — Secondary STT */}
                   {recStore.secondaryTranscript && (
                     <div>
                       <span className="text-[10px] font-medium text-purple-400 uppercase tracking-wide">
@@ -1751,19 +1959,31 @@ export function FloatingWidget({ onOpenSettings, regenerateEntry, onRegenerateEn
                       </p>
                     </div>
                   )}
-                  {recStore.rawTranscript &&
-                    recStore.rawTranscript !== recStore.primaryTranscript &&
-                    recStore.rawTranscript !== recStore.processedText && (
+                  {/* Merge Pass — two-pass pipeline (word selection + merge) */}
+                  {recStore.mergeText && (
                     <div>
                       <span className="text-[10px] font-medium text-amber-400 uppercase tracking-wide">
-                        Merged
+                        Merge Pass — {LLM_PROVIDERS.find((p) => p.id === settings.llmProvider)?.name ?? settings.llmProvider}
                       </span>
                       <p className="text-xs text-muted-foreground bg-muted/30 rounded p-1.5 mt-0.5 whitespace-pre-wrap">
-                        {recStore.rawTranscript}
+                        {recStore.mergeText}
                       </p>
                     </div>
                   )}
+                  {/* Format Pass — two-pass pipeline (mode formatting) */}
                   {recStore.processedText &&
+                    recStore.processedText !== recStore.mergeText && (
+                    <div>
+                      <span className="text-[10px] font-medium text-green-400 uppercase tracking-wide">
+                        Format Pass — {LLM_PROVIDERS.find((p) => p.id === settings.llmProvider)?.name ?? settings.llmProvider}
+                      </span>
+                      <p className="text-xs text-muted-foreground bg-muted/30 rounded p-1.5 mt-0.5 whitespace-pre-wrap">
+                        {recStore.processedText}
+                      </p>
+                    </div>
+                  )}
+                  {/* Single STT: LLM output (no merge pass) */}
+                  {!recStore.mergeText && recStore.processedText &&
                     recStore.processedText !== recStore.rawTranscript && (
                     <div>
                       <span className="text-[10px] font-medium text-green-400 uppercase tracking-wide">

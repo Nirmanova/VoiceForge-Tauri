@@ -54,6 +54,7 @@ INSTRUCTION_CHAR_LIMITS = {
 # Must look like a real transcript — this is fed as prior decoder context.
 # Contains Indian CA vocabulary in natural sentence form.
 WHISPER_BASE_TRANSCRIPT = (
+    "Transcribe only spoken words. Do not add parenthetical sound tags. "
     "The GSTIN is 27AABCU9603R1ZX and the PAN is AABCU9603R. "
     "TDS under Section 194C was deducted at 1%. "
     "The ITR was filed on the income tax portal before the due date. "
@@ -71,6 +72,7 @@ GEMINI_BASE_INSTRUCTION = (
     "Use Indian number formatting: lakh, crore, not million or billion. "
     "Do not translate Hindi or Marathi words — transcribe them phonetically. "
     "Do not add punctuation or filler words that were not spoken. "
+    "Do not include parenthetical descriptions of background sounds, music, or noise. "
     "Preserve brand names, company names, and proper nouns exactly."
 )
 
@@ -86,15 +88,17 @@ ASSEMBLYAI_BASE_INSTRUCTION = (
     "2. Use Indian number formatting: lakh and crore, never million or billion. "
     "3. Do not translate Hindi or Marathi words — transcribe phonetically. "
     "4. Do not add words, filler phrases, or punctuation not spoken. "
-    "5. Preserve proper nouns, company names, and brand names exactly as spoken."
+    "5. Do not output parenthetical sound or music labels (e.g. (applause), (traffic)). "
+    "6. Preserve proper nouns, company names, and brand names exactly as spoken."
 )
 
 # For Local Whisper — compact fallback when user provides no custom hint.
 # Must fit within 224 chars. This is a comma list, not a sentence.
 LOCAL_WHISPER_FALLBACK = (
     "GSTIN, PAN, TDS, ITR, GST, MCA, UDIN, ICAI, "
-    "lakh, crore, Section 194C, DIN, CIN, NCLT, SEBI"
-)  # 96 chars — leaves 128 chars for user additions
+    "lakh, crore, Section 194C, DIN, CIN, NCLT, SEBI, "
+    "spoken words only, no sound effect captions"
+)  # compact; local_whisper truncates at 220
 
 
 # ---------------------------------------------------------------------------

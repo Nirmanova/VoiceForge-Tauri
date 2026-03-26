@@ -3,7 +3,7 @@ use tauri::AppHandle;
 const KEYCHAIN_SERVICE: &str = "VoiceForge";
 const API_KEYS: &[&str] = &[
     "sarvam", "openai", "anthropic", "groq", "gemini",
-    "elevenlabs", "assemblyai", "local_whisper", "indic_whisper",
+    "elevenlabs", "assemblyai", "deepgram", "perplexity",
 ];
 
 fn get_entry(key: &str) -> Result<keyring::Entry, String> {

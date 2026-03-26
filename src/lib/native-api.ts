@@ -5,21 +5,18 @@ export const isTauri = (): boolean => {
   );
 };
 
-export const isElectron = (): boolean => {
-  if (isTauri()) return true; // Tauri adapter implements the same interface
-  return (
-    typeof window !== "undefined" &&
-    typeof (window as unknown as { electronAPI?: unknown }).electronAPI !== "undefined"
-  );
+/** True when running inside a native desktop shell (currently Tauri). */
+export const isNativeApp = (): boolean => {
+  return isTauri();
 };
 
 import { tauriAPI } from "./tauri-api";
 
-export function electronAPI(): ElectronAPI | undefined {
+export function nativeAPI(): NativeAPI | undefined {
   if (isTauri()) {
     return tauriAPI;
   }
-  return (window as unknown as { electronAPI?: ElectronAPI }).electronAPI;
+  return undefined;
 }
 
 export interface PillState {
@@ -29,6 +26,7 @@ export interface PillState {
   text?: string;
   message?: string;
   level?: number;
+  mode?: "dictation" | "command";
 }
 
 export interface HistoryEntry {
@@ -47,7 +45,7 @@ export interface HistoryEntry {
   confidence?: number | null;
 }
 
-export interface ElectronAPI {
+export interface NativeAPI {
   getVersion: () => Promise<string>;
   getBackendPort: () => Promise<number>;
   quit: () => Promise<void>;
@@ -58,8 +56,14 @@ export interface ElectronAPI {
   restartBackend?: () => Promise<{ ok: boolean }>;
   updateHotkeys: (hotkeys: unknown) => Promise<{ ok: boolean; failed?: string }>;
   validateHotkey: (accelerator: string) => Promise<boolean>;
+  suspendHotkeysForCapture?: () => Promise<void>;
+  resumeHotkeysAfterCapture?: () => Promise<void>;
   writeToClipboard: (text: string) => Promise<void>;
-  pasteAtCursor: (text: string, keepInClipboard?: boolean) => Promise<{ success: boolean; fallback?: string }>;
+  pasteAtCursor: (
+    text: string,
+    keepInClipboard?: boolean,
+    pasteMode?: "normal" | "optimistic" | "upgrade"
+  ) => Promise<{ success: boolean; fallback?: string }>;
   getApiKey: (key: string) => Promise<string | null>;
   setApiKey: (key: string, value: string) => Promise<void>;
   deleteApiKey: (key: string) => Promise<void>;

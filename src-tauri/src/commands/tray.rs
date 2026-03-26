@@ -64,7 +64,7 @@ fn build_tray_menu(app: &AppHandle) -> Result<tauri::menu::Menu<tauri::Wry>, tau
                 }
             }
             "toggle_recording" => {
-                let _ = app_handle.emit("recording:start", true);
+                crate::commands::hotkeys::begin_recording_from_hotkey(&app_handle, None);
             }
             "settings" => {
                 if let Some(win) = app_handle.get_webview_window("main") {

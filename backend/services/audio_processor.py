@@ -4,9 +4,8 @@ Audio format conversion for VoiceForge.
 Format conversion only — no enhancement, no filtering.
 `convert_to_wav` can produce 16-bit PCM mono WAV at 16 kHz when pydub is available.
 
-The STT router currently passes uploads through `encode_audio_for_provider`, which returns
-the original path (browser typically sends WebM/Opus; cloud STT APIs accept that). Local
-Whisper / IndicWhisper use faster-whisper / HF pipelines that read the file path directly.
+The STT router passes uploads through `encode_audio_for_provider`, which returns the
+original path for most providers (browser typically sends WebM/Opus; cloud STT accepts that).
 """
 
 import logging
@@ -36,8 +35,6 @@ WAV_SAMPLE_WIDTH = 2  # 16-bit PCM
 PROVIDER_SAMPLE_RATES = {
     "groq": 16000,
     "openai": 16000,
-    "local_whisper": 16000,
-    "indic_whisper": 16000,
     "gemini": 16000,
     "sarvam": 16000,
     "elevenlabs": 44100,

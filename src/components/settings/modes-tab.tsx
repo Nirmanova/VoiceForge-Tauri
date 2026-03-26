@@ -8,95 +8,7 @@ import { Separator } from "@/components/ui/separator";
 import { useSettingsStore } from "@/stores/settings-store";
 import { BUILTIN_MODE_IDS } from "@/lib/constants";
 import { toast } from "sonner";
-import type { Mode } from "@/types";
-
-const MATCH_TYPE_OPTIONS = [
-  { value: "contains", label: "contains" },
-  { value: "startsWith", label: "starts with" },
-  { value: "exact", label: "exact" },
-] as const;
-
-function WindowModeRuleForm() {
-  const [pattern, setPattern] = useState("");
-  const [matchType, setMatchType] = useState<"contains" | "exact" | "startsWith">("contains");
-  const [modeId, setModeId] = useState("");
-  const { modes, addWindowModeRule } = useSettingsStore();
-
-  const handleAdd = () => {
-    const trimmed = pattern.trim();
-    if (!trimmed) {
-      toast.error("Enter an app name pattern");
-      return;
-    }
-    if (!modeId) {
-      toast.error("Select a mode");
-      return;
-    }
-    addWindowModeRule({
-      id: crypto.randomUUID(),
-      appPattern: trimmed,
-      modeId,
-      matchType,
-      enabled: true,
-    });
-    setPattern("");
-    setModeId("");
-    toast.success("Rule added");
-  };
-
-  const builtin = modes.filter((m) => m.isBuiltIn).sort(
-    (a, b) => BUILTIN_MODE_IDS.indexOf(a.id as (typeof BUILTIN_MODE_IDS)[number]) - BUILTIN_MODE_IDS.indexOf(b.id as (typeof BUILTIN_MODE_IDS)[number])
-  );
-  const custom = modes.filter((m) => !m.isBuiltIn);
-
-  return (
-    <div className="flex flex-wrap items-end gap-2 p-2 rounded-md border border-dashed border-border">
-      <div className="flex-1 min-w-[140px] space-y-1">
-        <Label className="text-xs">App name pattern</Label>
-        <Input
-          value={pattern}
-          onChange={(e) => setPattern(e.target.value)}
-          placeholder="e.g. word, excel"
-          className="h-8"
-        />
-      </div>
-      <div className="w-24 space-y-1">
-        <Label className="text-xs">Match</Label>
-        <select
-          value={matchType}
-          onChange={(e) => setMatchType(e.target.value as "contains" | "exact" | "startsWith")}
-          className="flex h-8 w-full rounded-md border border-input bg-transparent px-2 text-sm"
-        >
-          {MATCH_TYPE_OPTIONS.map((o) => (
-            <option key={o.value} value={o.value}>{o.label}</option>
-          ))}
-        </select>
-      </div>
-      <div className="w-32 space-y-1">
-        <Label className="text-xs">Mode</Label>
-        <select
-          value={modeId}
-          onChange={(e) => setModeId(e.target.value)}
-          className="flex h-8 w-full rounded-md border border-input bg-transparent px-2 text-sm"
-        >
-          <option value="">Select...</option>
-          {builtin.map((m) => (
-            <option key={m.id} value={m.id}>{m.icon} {m.name}</option>
-          ))}
-          {custom.length > 0 && (
-            <>
-              <option disabled>──────────</option>
-              {custom.map((m) => (
-                <option key={m.id} value={m.id}>{m.icon} {m.name}</option>
-              ))}
-            </>
-          )}
-        </select>
-      </div>
-      <Button size="sm" className="h-8" onClick={handleAdd}>Add Rule</Button>
-    </div>
-  );
-}
+import type { Mode, PrismFlags } from "@/types";
 
 function BuiltInModeCard({ mode }: { mode: Mode }) {
   const { updateMode } = useSettingsStore();
@@ -222,13 +134,14 @@ function CustomModeCard({ mode, onDelete }: { mode: Mode; onDelete: () => void }
   );
 }
 
-export function ModesTab() {
+type ModesTabProps = { embedded?: boolean };
+
+export function ModesTab({ embedded = false }: ModesTabProps) {
   const {
     modes,
-    windowModeRules,
+    advancedSettings,
+    setAdvancedSettings,
     addMode,
-    updateWindowModeRule,
-    deleteWindowModeRule,
     deleteMode,
   } = useSettingsStore();
 
@@ -256,12 +169,14 @@ export function ModesTab() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h3 className="text-lg font-medium">Modes</h3>
-        <p className="text-sm text-muted-foreground">
-          Built-in modes and custom modes. Built-in modes can have their instructions edited but not deleted.
-        </p>
-      </div>
+      {!embedded && (
+        <div>
+          <h3 className="text-lg font-medium">Modes</h3>
+          <p className="text-sm text-muted-foreground">
+            Built-in modes and custom modes. Built-in modes can have their instructions edited but not deleted.
+          </p>
+        </div>
+      )}
 
       <div>
         <h4 className="font-medium mb-2">Built-in modes</h4>
@@ -310,43 +225,122 @@ export function ModesTab() {
       <Separator />
 
       <div className="space-y-3">
-        <h4 className="font-medium">Window Mode Rules</h4>
-        <p className="text-sm text-muted-foreground">
-          Automatically switch modes based on which app you&apos;re dictating into.
-        </p>
-        <div className="space-y-2">
-          {windowModeRules.map((rule) => {
-            const mode = modes.find((m) => m.id === rule.modeId);
-            return (
-              <div
-                key={rule.id}
-                className="flex items-center gap-2 p-2 rounded-md border border-border bg-muted/30"
-              >
-                <span className="text-sm font-medium truncate flex-1 min-w-0" title={rule.appPattern}>
-                  {rule.appPattern}
-                </span>
-                <span className="text-[10px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground shrink-0">
-                  {rule.matchType}
-                </span>
-                <span className="text-xs text-muted-foreground shrink-0">→ {mode?.name ?? rule.modeId}</span>
-                <Switch
-                  checked={rule.enabled}
-                  onCheckedChange={(checked) => updateWindowModeRule(rule.id, { enabled: checked })}
-                  className="scale-75 shrink-0"
-                />
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="h-6 w-6 shrink-0 text-destructive hover:text-destructive"
-                  onClick={() => deleteWindowModeRule(rule.id)}
-                >
-                  ×
-                </Button>
-              </div>
-            );
-          })}
+        <h4 className="font-medium">Pipeline &amp; PRISM</h4>
+        <div className="flex items-center justify-between rounded-lg border p-3">
+          <div>
+            <Label className="text-sm font-medium">Require backend before recording</Label>
+            <p className="text-xs text-muted-foreground">Block mic start until health check passes</p>
+          </div>
+          <Switch
+            checked={advancedSettings.requirePipelineReady !== false}
+            onCheckedChange={(v) => setAdvancedSettings({ requirePipelineReady: v })}
+          />
         </div>
-        <WindowModeRuleForm />
+        <div className="flex items-center justify-between rounded-lg border p-3">
+          <div className="flex-1 min-w-0">
+            <Label className="text-sm font-medium">Mic pre-warm</Label>
+            <p className="text-xs text-muted-foreground">
+              Keep mic stream alive after recording for instant next start. Set to 0 to disable (mic releases immediately).
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0 ml-3">
+            <input
+              type="number"
+              min={0}
+              max={300}
+              step={5}
+              value={advancedSettings.micPreWarmSeconds ?? 30}
+              onChange={(e) => setAdvancedSettings({ micPreWarmSeconds: Math.max(0, Math.min(300, Number(e.target.value) || 0)) })}
+              className="w-16 h-8 rounded-md border border-input bg-transparent px-2 text-sm text-center"
+            />
+            <span className="text-xs text-muted-foreground">sec</span>
+          </div>
+        </div>
+        <div className="flex items-center justify-between rounded-lg border p-3">
+          <div>
+            <Label className="text-sm font-medium">Screen context</Label>
+            <p className="text-xs text-muted-foreground">Capture active window info to help PRISM understand context</p>
+          </div>
+          <Switch
+            checked={advancedSettings.enableContext !== false}
+            onCheckedChange={(v) => setAdvancedSettings({ enableContext: v })}
+          />
+        </div>
+        {advancedSettings.enableContext !== false && (
+          <div className="space-y-1 max-w-md">
+            <Label className="text-xs">Context level</Label>
+            <select
+              value={advancedSettings.contextLevel ?? "app-only"}
+              onChange={(e) =>
+                setAdvancedSettings({ contextLevel: e.target.value as "app-only" | "screen-ocr" | "vision" })
+              }
+              className="flex h-9 w-full rounded-md border border-input bg-transparent px-2 text-sm"
+            >
+              <option value="app-only">App only (window title &amp; app name)</option>
+              <option value="vision">App + Screenshot (sends screenshot to vision LLM)</option>
+            </select>
+            <p className="text-[11px] text-muted-foreground">
+              &quot;App + Screenshot&quot; requires a vision-capable LLM (Gemini, OpenAI, or Claude).
+            </p>
+          </div>
+        )}
+
+        <Separator className="my-2" />
+
+        <div className="space-y-2">
+          <div>
+            <Label className="text-sm font-medium">PRISM Components</Label>
+            <p className="text-xs text-muted-foreground">Toggle individual prompt blocks for testing. All enabled by default.</p>
+          </div>
+          {([
+            ["prismInstructions", "PRISM Instructions", "Your word selection & accuracy rules from Prompts tab"],
+            ["domainVocabulary", "Domain Vocabulary", "Predefined terms for selected domain (CA, Banking, etc.)"],
+            ["customVocabulary", "Custom Vocabulary", "Your dictionary entries sent to STT hints and LLM"],
+            ["learnedCorrections", "Learned Corrections", "Auto-learned word corrections from your edits"],
+            ["userProfile", "User Profile", "Your system prompt from Prompts tab"],
+            ["screenContext", "Screen Context", "Active app name & window title in LLM prompt"],
+            ["screenshot", "Screenshot / Vision", "Screenshot sent to vision-capable LLM"],
+            ["outputMode", "Output Mode", "Mode formatting rules (dictation, email, chat, code)"],
+          ] as [keyof PrismFlags, string, string][]).map(([key, label, desc]) => (
+            <div key={key} className="flex items-center justify-between rounded-lg border p-2.5">
+              <div>
+                <Label className="text-xs font-medium">{label}</Label>
+                <p className="text-[11px] text-muted-foreground">{desc}</p>
+              </div>
+              <Switch
+                checked={(advancedSettings.prismFlags?.[key] as boolean) !== false}
+                onCheckedChange={(v) =>
+                  setAdvancedSettings({
+                    prismFlags: { ...advancedSettings.prismFlags, [key]: v } as PrismFlags,
+                  })
+                }
+              />
+            </div>
+          ))}
+        </div>
+
+        <Separator className="my-2" />
+
+        <div className="space-y-2">
+          <div>
+            <Label className="text-sm font-medium">Dual STT Pipeline</Label>
+            <p className="text-xs text-muted-foreground">Controls how dual/multi STT transcripts are processed.</p>
+          </div>
+          <div className="flex items-center justify-between rounded-lg border p-2.5">
+            <div>
+              <Label className="text-xs font-medium">Single-pass PRISM</Label>
+              <p className="text-[11px] text-muted-foreground">Merge + format in 1 LLM call instead of 2 (faster, ~2-3s vs ~4-6s)</p>
+            </div>
+            <Switch
+              checked={advancedSettings.prismFlags?.singlePassPrism === true}
+              onCheckedChange={(v) =>
+                setAdvancedSettings({
+                  prismFlags: { ...advancedSettings.prismFlags, singlePassPrism: v } as PrismFlags,
+                })
+              }
+            />
+          </div>
+        </div>
       </div>
     </div>
   );

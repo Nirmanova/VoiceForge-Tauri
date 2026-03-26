@@ -109,3 +109,47 @@ export function validateCancelHotkey(combo: string): { valid: boolean; warning?:
   }
   return validateHotkey(combo);
 }
+
+/**
+ * Convert a UI/display combo (e.g. "Ctrl+Shift+Backquote") into a backend accelerator.
+ * Tauri is stricter about token names than Electron.
+ */
+export function toBackendAccelerator(
+  combo: string,
+  runtime: "tauri"
+): string {
+  const parts = combo
+    .split("+")
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  if (parts.length === 0) return combo;
+
+  const mapped = parts.map((raw) => {
+    const t = raw.toLowerCase();
+
+    if (t === "ctrl" || t === "control") {
+      return runtime === "tauri" ? "CmdOrCtrl" : "Ctrl";
+    }
+    if (t === "commandorcontrol" || t === "cmdorctrl" || t === "cmdorcontrol") {
+      return runtime === "tauri" ? "CmdOrCtrl" : "Ctrl";
+    }
+    if (t === "shift") return "Shift";
+    if (t === "alt" || t === "option") return "Alt";
+    if (t === "meta" || t === "win" || t === "windows" || t === "command" || t === "cmd") {
+      return runtime === "tauri" ? "Super" : "Meta";
+    }
+    if (t === "esc" || t === "escape") return "Esc";
+    if (t === "return") return "Enter";
+    if (t === "backquote" || t === "grave" || t === "`") return "Backquote";
+
+    if (/^[a-z]$/i.test(raw)) {
+      const upper = raw.toUpperCase();
+      return runtime === "tauri" ? `Key${upper}` : upper;
+    }
+    if (/^[0-9]$/.test(raw)) return raw;
+    return raw;
+  });
+
+  return mapped.join("+");
+}

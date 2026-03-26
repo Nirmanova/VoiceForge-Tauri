@@ -8,6 +8,7 @@ pub mod hotkeys;
 pub mod keychain;
 pub mod notification;
 pub mod pill;
+pub mod ask_window;
 pub mod settings;
 pub mod startup;
 pub mod tray;

@@ -3,11 +3,12 @@ import ReactDOM from "react-dom/client";
 import App from "./App";
 import "./index.css";
 
-const isElectronEnv = typeof window !== "undefined" &&
-  typeof (window as any).electronAPI !== "undefined";
+const isDesktopShell =
+  typeof window !== "undefined" &&
+  typeof (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ !== "undefined";
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
-  isElectronEnv ? (
+  isDesktopShell ? (
     <App />
   ) : (
     <React.StrictMode>

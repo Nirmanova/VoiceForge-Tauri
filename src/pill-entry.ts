@@ -1,7 +1,6 @@
 /**
  * Pill overlay entry point for Tauri.
- * Listens to Tauri events instead of Electron IPC.
- * Adapted from electron-pill/pill.js.
+ * Listens to Tauri events for pill state updates.
  */
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
@@ -21,12 +20,14 @@ const closeBtn = document.getElementById("closeBtn")!;
 let hideTimeout: ReturnType<typeof setTimeout> | null = null;
 let durationInterval: ReturnType<typeof setInterval> | null = null;
 
-const DONE_HIDE_MS = 1800;
+const DONE_HIDE_MS = 2000;
 const ERROR_HIDE_MS = 4000;
 const INFO_HIDE_MS = 1500;
 
+let isCommandMode = false;
+
 function setState(name: string) {
-  pill.className = "pill " + (name || "");
+  pill.className = "pill " + (name || "") + (isCommandMode ? " command-mode" : "");
   iconRecording.classList.toggle("active", name === "recording");
   iconProcessing.classList.toggle("active", name === "processing" || name === "transcribing");
   iconDone.classList.toggle("active", name === "done");
@@ -79,17 +80,22 @@ interface PillPayload {
   step?: string;
   text?: string;
   message?: string;
+  mode?: "dictation" | "command";
 }
 
 listen<PillPayload>("pill:state", (event) => {
   const payload = event.payload;
   if (!payload || !payload.state) return;
 
+  // Track command mode for visual styling
+  if (payload.mode === "command") isCommandMode = true;
+  else if (payload.mode === "dictation" || payload.state === "done" || payload.state === "error") isCommandMode = false;
+
   const s = payload.state;
 
   if (s === "recording") {
     setState("recording");
-    statusText.textContent = "Recording...";
+    statusText.textContent = isCommandMode ? "Command..." : "Recording...";
     subText.textContent = "";
     if (!durationInterval) {
       durationEl.textContent = formatDuration(payload.duration || 0);
@@ -138,6 +144,9 @@ listen<PillPayload>("pill:state", (event) => {
     statusText.textContent = text || "Done";
     subText.textContent = "";
     durationEl.textContent = "";
+    // Self-schedule hide as a robust fallback — the main window also
+    // schedules via scheduleFloatingPillHide, but if its timer is
+    // cleared or never fires, the pill must still disappear.
     scheduleHide(DONE_HIDE_MS);
   } else if (s === "error") {
     if (durationInterval) {

@@ -1,9 +1,10 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
 import { useSettingsStore } from "@/stores/settings-store";
 import { STT_PROVIDERS, LLM_PROVIDERS, BUILTIN_MODE_IDS, DEFAULT_MODES } from "@/lib/constants";
 import { Switch } from "@/components/ui/switch";
 import { Label } from "@/components/ui/label";
-import { isElectron, electronAPI } from "@/lib/electron";
+import { isNativeApp, nativeAPI } from "@/lib/native-api";
+import { getOllamaStatus, pullOllamaModel } from "@/lib/api-client";
 
 function SelectDropdown({
   value,
@@ -51,6 +52,7 @@ export function ProviderBar() {
     llmProvider, llmModel, selectedModeId, modes,
     postProcessingEnabled, setPostProcessingEnabled,
     dualSTTEnabled, secondarySTTProvider, secondarySTTModel, secondarySTTLanguage,
+    advancedSettings, setAdvancedSettings,
     extraSTTProviders, addExtraSTTProvider, removeExtraSTTProvider, updateExtraSTTProvider,
     setSTTProvider, setSTTModel, setSTTLanguage,
     setLLMProvider, setLLMModel, setSelectedMode,
@@ -59,9 +61,9 @@ export function ProviderBar() {
 
   const [contextBadge, setContextBadge] = useState<string | null>(null);
   useEffect(() => {
-    if (!isElectron()) return;
+    if (!isNativeApp()) return;
     let cancelled = false;
-    electronAPI()?.getLastContext?.().then((ctx) => {
+    nativeAPI()?.getLastContext?.().then((ctx) => {
       if (cancelled) return;
       if (ctx?.app?.appName) {
         setContextBadge(ctx.app.appName);
@@ -71,6 +73,54 @@ export function ProviderBar() {
     });
     return () => { cancelled = true; };
   }, []);
+
+  // ── Ollama model download state ──────────────────────────────────
+  const [ollamaDownloaded, setOllamaDownloaded] = useState<string[]>([]);
+  const [ollamaAvailable, setOllamaAvailable] = useState(false);
+  const [downloadingModel, setDownloadingModel] = useState<string | null>(null);
+  const [downloadProgress, setDownloadProgress] = useState(0);
+  const [downloadStatus, setDownloadStatus] = useState("");
+
+  const refreshOllamaStatus = useCallback(async () => {
+    try {
+      const status = await getOllamaStatus();
+      setOllamaAvailable(status.available);
+      setOllamaDownloaded(status.models);
+    } catch {
+      setOllamaAvailable(false);
+      setOllamaDownloaded([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (llmProvider === "ollama") {
+      refreshOllamaStatus();
+    }
+  }, [llmProvider, refreshOllamaStatus]);
+
+  const isOllamaModelDownloaded = (modelId: string) => {
+    return ollamaDownloaded.some(
+      (m) => m === modelId || m.startsWith(modelId + ":") || modelId.startsWith(m + ":")
+    );
+  };
+
+  const handlePullModel = async () => {
+    if (downloadingModel) return;
+    setDownloadingModel(llmModel);
+    setDownloadProgress(0);
+    setDownloadStatus("Starting download...");
+    try {
+      await pullOllamaModel(llmModel, (percent, status) => {
+        setDownloadProgress(percent);
+        setDownloadStatus(status);
+      });
+      await refreshOllamaStatus();
+    } catch (e) {
+      setDownloadStatus(e instanceof Error ? e.message : "Download failed");
+    } finally {
+      setDownloadingModel(null);
+    }
+  };
 
   const currentSTT = STT_PROVIDERS.find((p) => p.id === sttProvider) || STT_PROVIDERS[0];
   const currentLLM = LLM_PROVIDERS.find((p) => p.id === llmProvider) || LLM_PROVIDERS[0];
@@ -169,6 +219,16 @@ export function ProviderBar() {
             />
             <span />
           </div>
+          <div className="flex items-center gap-2 pl-8 text-xs text-muted-foreground">
+            <Switch
+              id="dual-primary-only"
+              checked={Boolean(advancedSettings.dualSttPrimaryOnly)}
+              onCheckedChange={(v) => setAdvancedSettings({ dualSttPrimaryOnly: v })}
+            />
+            <label htmlFor="dual-primary-only" className="cursor-pointer select-none">
+              Primary only when non-empty (faster — skips merge when A has text)
+            </label>
+          </div>
           {extraSTTProviders.map((entry, idx) => {
             const ord = 3 + idx;
             const ordLabel = ord === 3 ? "3rd" : ord === 4 ? "4th" : "5th";
@@ -260,7 +320,12 @@ export function ProviderBar() {
         <SelectDropdown
           value={llmModel}
           onChange={setLLMModel}
-          options={currentLLM.models.map((m) => ({ value: m.id, label: m.name }))}
+          options={currentLLM.models.map((m) => ({
+            value: m.id,
+            label: llmProvider === "ollama"
+              ? `${m.name}${isOllamaModelDownloaded(m.id) ? " \u2713" : ""}`
+              : m.name,
+          }))}
           label="LLM Model"
         />
         <SelectDropdown
@@ -287,6 +352,34 @@ export function ProviderBar() {
         />
         <span />
       </div>
+
+      {llmProvider === "ollama" && !isOllamaModelDownloaded(llmModel) && (
+        <div className="flex items-center gap-2 pl-8 text-xs">
+          {!ollamaAvailable ? (
+            <span className="text-destructive">Ollama is not running. Start it first.</span>
+          ) : downloadingModel ? (
+            <>
+              <span className="text-muted-foreground">
+                {downloadStatus.length > 40 ? downloadStatus.slice(0, 40) + "..." : downloadStatus}
+              </span>
+              <div className="w-24 h-1.5 bg-secondary rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-primary rounded-full transition-all duration-300"
+                  style={{ width: `${downloadProgress}%` }}
+                />
+              </div>
+              <span className="text-muted-foreground">{downloadProgress}%</span>
+            </>
+          ) : (
+            <button
+              onClick={handlePullModel}
+              className="text-primary hover:text-primary/80 font-medium"
+            >
+              Download {currentLLM.models.find((m) => m.id === llmModel)?.name || llmModel}
+            </button>
+          )}
+        </div>
+      )}
 
       <div className="flex items-center justify-between gap-4 flex-shrink-0 pt-1" data-voiceforge="post-processing-row">
         <div className="flex items-center gap-2">

@@ -10,11 +10,14 @@ from difflib import SequenceMatcher
 logger = logging.getLogger(__name__)
 
 DEFAULT_CONFIDENCE = 0.75
-FAST_PATH_SIMILARITY_THRESHOLD = 0.95
-SARVAM_HIGH_CONFIDENCE = 0.92
-OTHERS_LOW_CONFIDENCE = 0.70
+# Lower = more pairs qualify for fast-path “highly similar” (fewer LLM merges).
+FAST_PATH_SIMILARITY_THRESHOLD = 0.88
+SARVAM_HIGH_CONFIDENCE = 0.85
+OTHERS_LOW_CONFIDENCE = 0.75
 AGREEMENT_BONUS_THRESHOLD = 0.80
 AGREEMENT_BONUS = 0.05
+# If other provider's confidence exceeds Sarvam's by this gap, prefer the other
+SARVAM_CONFIDENCE_GAP = 0.10
 
 
 @dataclass
@@ -44,7 +47,7 @@ def _word_similarity(a: str, b: str) -> float:
 
 
 def _all_highly_similar(results: list[STTResult]) -> bool:
-    """True if all non-empty transcripts are >95% word-similar."""
+    """True if all non-empty transcripts are >= FAST_PATH_SIMILARITY_THRESHOLD word-similar."""
     texts = [r.transcript.strip() for r in results if r.transcript.strip()]
     if len(texts) <= 1:
         return True
@@ -101,16 +104,23 @@ def _diff_merge_two(a: STTResult, b: STTResult) -> tuple[str, bool]:
 
         elif tag == "replace":
             if either_is_sarvam:
-                # Sarvam always wins on disagreements (Indian terms, names, etc.)
-                merged.extend(seg_a if a_is_sarvam else seg_b)
+                # Sarvam preferred for Indian terms, but confidence-gap can override
+                sarvam_seg = seg_a if a_is_sarvam else seg_b
+                other_seg = seg_b if a_is_sarvam else seg_a
+                other_conf = b.confidence if a_is_sarvam else a.confidence
+                sarvam_conf = a.confidence if a_is_sarvam else b.confidence
+                if other_conf - sarvam_conf > SARVAM_CONFIDENCE_GAP:
+                    # Other provider significantly more confident — use theirs
+                    merged.extend(other_seg)
+                else:
+                    # Sarvam preferred (mild bias for Indian context)
+                    merged.extend(sarvam_seg)
             elif len(seg_a) != len(seg_b):
                 # Different word counts → use the longer version (more complete)
                 merged.extend(seg_a if len(seg_a) > len(seg_b) else seg_b)
             else:
-                # Equal word counts, no Sarvam → genuinely ambiguous
-                # Best guess: use seg_a, but flag for caller
-                merged.extend(seg_a)
-                had_ambiguous = True
+                # Equal word counts, no Sarvam → pick higher-confidence provider (deterministic)
+                merged.extend(seg_a if a.confidence >= b.confidence else seg_b)
 
         elif tag == "insert":
             # B has extra words A doesn't — include them
@@ -144,9 +154,13 @@ def _diff_merge_multi(results: list[STTResult]) -> tuple[str, bool]:
     non_sarvam = [r for r in valid if r.provider.lower() != "sarvam"]
 
     if sarvam and non_sarvam:
-        # Use Sarvam as base; merge with best non-Sarvam partner
         best_other = max(non_sarvam, key=lambda r: r.confidence)
-        merged_text, had_ambiguous = _diff_merge_two(sarvam, best_other)
+        if best_other.confidence - sarvam.confidence > SARVAM_CONFIDENCE_GAP:
+            # Best non-Sarvam significantly more confident — use it as base
+            merged_text, had_ambiguous = _diff_merge_two(best_other, sarvam)
+        else:
+            # Use Sarvam as base; merge with best non-Sarvam partner
+            merged_text, had_ambiguous = _diff_merge_two(sarvam, best_other)
         return merged_text, had_ambiguous
 
     # No Sarvam: pair highest-confidence two, then fold in remaining
@@ -326,11 +340,12 @@ a confidence score (0.0 = very uncertain, 1.0 = very confident).
 Merge rules — apply in this priority order:
 
 RULE 1 — Indian Context (highest priority):
-Sarvam AI is optimized for Indian accents. For Indian proper nouns 
-(names, cities like Koramangala, Bandra, Connaught Place), Hinglish 
-words, and Indian domain terms (Lakh, Crore, Aadhaar, GST, ITR, 
-prepone, revert back, do the needful, out of station), ALWAYS prefer 
-Sarvam's version regardless of confidence score.
+Sarvam AI is optimized for Indian accents. For Indian proper nouns
+(names, cities like Koramangala, Bandra, Connaught Place), Hinglish
+words, and Indian domain terms (Lakh, Crore, Aadhaar, GST, ITR,
+prepone, revert back, do the needful, out of station), prefer
+Sarvam's version. For general English words where another provider
+has significantly higher confidence, prefer the higher-confidence version.
 
 RULE 2 — Confidence-Weighted:
 For general English words, prefer the transcript from the provider 

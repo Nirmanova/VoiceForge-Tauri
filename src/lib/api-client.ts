@@ -1,4 +1,5 @@
-import { isElectron, electronAPI } from "./electron";
+import { isNativeApp, nativeAPI } from "./native-api";
+import type { PrismFlags } from "@/types";
 
 // ── Request abort manager ────────────────────────────────────────────
 let _activeController: AbortController | null = null;
@@ -42,8 +43,8 @@ function newSignal(timeoutMs?: number): AbortSignal {
 }
 
 function getApiBase(): string | Promise<string> {
-  if (isElectron()) {
-    const api = electronAPI();
+  if (isNativeApp()) {
+    const api = nativeAPI();
     if (api?.getBackendPort) {
       return api.getBackendPort().then((port) => `http://127.0.0.1:${port}/api`);
     }
@@ -61,36 +62,11 @@ export async function getApiBaseUrl(): Promise<string> {
   return base();
 }
 
-export interface ModelEntry {
-  downloaded: boolean;
-  size_mb?: number | null;
-}
-
-export interface ModelsStatusResult {
-  local_whisper?: { models: Record<string, ModelEntry> };
-  indic_whisper?: { downloaded: boolean };
-}
-
-export async function getModelsStatus(): Promise<ModelsStatusResult> {
+export async function getModelsStatus(): Promise<Record<string, unknown>> {
   const apiBase = await base();
   const res = await fetch(`${apiBase}/stt/models-status`);
   if (!res.ok) throw new Error(`Models status failed: ${res.status}`);
   return res.json();
-}
-
-export async function deleteModel(
-  provider: string,
-  model: string
-): Promise<{ success: boolean; message: string }> {
-  const apiBase = await base();
-  const res = await fetch(`${apiBase}/stt/delete-model`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ provider, model }),
-  });
-  const data = (await res.json().catch(() => ({}))) as { message?: string };
-  if (!res.ok) throw new Error(data.message || `Delete failed: ${res.status}`);
-  return data as { success: boolean; message: string };
 }
 
 export interface LLMResult {
@@ -189,12 +165,16 @@ export async function clearHistoryApi(): Promise<number> {
   return j.deleted ?? 0;
 }
 
-export async function saveCorrectionApi(original: string, corrected: string): Promise<{ promoted?: string }> {
+export async function saveCorrectionApi(
+  original: string,
+  corrected: string,
+  manual: boolean = false,
+): Promise<{ promoted?: string }> {
   const apiBase = await base();
   const res = await fetch(`${apiBase}/corrections`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ original, corrected }),
+    body: JSON.stringify({ original, corrected, manual }),
   });
   if (!res.ok) throw new Error(`Correction save failed ${res.status}`);
   return res.json();
@@ -233,6 +213,10 @@ export async function cleanupHistoryApi(retentionDays: number): Promise<number> 
 export interface TranscribeOptions {
   skipAbort?: boolean;
   userSystemPrompt?: string;
+  /** Extra PRISM system appendix (Settings → Prompts). */
+  prismInstructions?: string;
+  /** User-edited mode instructions (Settings → Modes). When set, PRISM prefers this over built-in MODE_DEFINITIONS. */
+  modeSystemPrompt?: string;
   domain?: string;
   screenContext?: Record<string, unknown>;
   postProcessing?: boolean;
@@ -240,6 +224,25 @@ export interface TranscribeOptions {
   llmModel?: string;
   llmApiKey?: string;
   mode?: string;
+  /** When true with dual STT, skip waiting on secondary if primary transcript is non-empty (faster, less merge). */
+  dualSttPrimaryOnly?: boolean;
+  /** Granular PRISM component toggles (which prompt blocks to include/exclude). */
+  prismFlags?: PrismFlags;
+}
+
+async function invokeStreamOnComplete(
+  onComplete: (transcript: string, isRaw: boolean, mergeText?: string) => void | Promise<void>,
+  transcript: string,
+  isRaw: boolean,
+  label: string,
+  mergeText?: string,
+): Promise<void> {
+  try {
+    await Promise.resolve(onComplete(transcript, isRaw, mergeText));
+  } catch (err) {
+    console.error(`[VoiceForge] ${label} onComplete failed:`, err);
+    throw err;
+  }
 }
 
 export async function transcribe(
@@ -263,6 +266,7 @@ export async function transcribe(
   formData.append("timeout", String(timeout));
   formData.append("stt_hint_prompt", sttHintPrompt);
   formData.append("user_system_prompt", options?.userSystemPrompt ?? "");
+  formData.append("prism_instructions", options?.prismInstructions ?? "");
   formData.append("domain", options?.domain ?? "general");
   formData.append("screen_context", JSON.stringify(options?.screenContext ?? {}));
   formData.append("post_processing", String(options?.postProcessing ?? true));
@@ -270,6 +274,8 @@ export async function transcribe(
   formData.append("llm_model", options?.llmModel ?? "");
   formData.append("llm_api_key", options?.llmApiKey ?? "");
   formData.append("mode", options?.mode ?? "auto");
+  formData.append("mode_system_prompt", options?.modeSystemPrompt ?? "");
+  formData.append("prism_flags", JSON.stringify(options?.prismFlags ?? {}));
 
   const apiBase = await base();
   let res: Response;
@@ -312,7 +318,7 @@ export async function transcribeStream(
   sttHintPrompt: string = "",
   options: TranscribeOptions | undefined,
   onRaw: (raw: string, meta: { confidence?: number; speakers?: string[]; speechModelUsed?: string }) => void,
-  onComplete: (transcript: string, isRaw: boolean) => void,
+  onComplete: (transcript: string, isRaw: boolean) => void | Promise<void>,
 ): Promise<void> {
   const formData = new FormData();
   formData.append("audio", audioBlob, audioBlob.type.includes("wav") ? "recording.wav" : "recording.webm");
@@ -324,6 +330,7 @@ export async function transcribeStream(
   formData.append("timeout", String(timeout));
   formData.append("stt_hint_prompt", sttHintPrompt);
   formData.append("user_system_prompt", options?.userSystemPrompt ?? "");
+  formData.append("prism_instructions", options?.prismInstructions ?? "");
   formData.append("domain", options?.domain ?? "general");
   formData.append("screen_context", JSON.stringify(options?.screenContext ?? {}));
   formData.append("post_processing", String(options?.postProcessing ?? true));
@@ -331,6 +338,8 @@ export async function transcribeStream(
   formData.append("llm_model", options?.llmModel ?? "");
   formData.append("llm_api_key", options?.llmApiKey ?? "");
   formData.append("mode", options?.mode ?? "auto");
+  formData.append("mode_system_prompt", options?.modeSystemPrompt ?? "");
+  formData.append("prism_flags", JSON.stringify(options?.prismFlags ?? {}));
 
   const apiBase = await base();
   let res: Response;
@@ -378,7 +387,7 @@ export async function transcribeStream(
           });
         }
         if (event.stage === "complete") {
-          onComplete(event.transcript ?? "", event.raw === true);
+          await invokeStreamOnComplete(onComplete, event.transcript ?? "", event.raw === true, "transcribeStream");
         }
       } catch (e) {
         if (e instanceof SyntaxError) continue;
@@ -391,8 +400,13 @@ export async function transcribeStream(
     try {
       const event = JSON.parse(buffer);
       if (event.stage === "error") throw new Error(event.error || "Transcription stream error");
-      if (event.stage === "complete") onComplete(event.transcript ?? "", event.raw === true);
-    } catch { /* ignore parse errors on trailing data */ }
+      if (event.stage === "complete") {
+        await invokeStreamOnComplete(onComplete, event.transcript ?? "", event.raw === true, "transcribeStream");
+      }
+    } catch (e) {
+      if (e instanceof SyntaxError) return;
+      throw e;
+    }
   }
 }
 
@@ -570,6 +584,7 @@ export async function transcribeDual(
   formData.append("timeout", String(timeout));
   formData.append("stt_hint_prompt", sttHintPrompt);
   formData.append("user_system_prompt", options?.userSystemPrompt ?? "");
+  formData.append("prism_instructions", options?.prismInstructions ?? "");
   formData.append("domain", options?.domain ?? "general");
   formData.append("screen_context", JSON.stringify(options?.screenContext ?? {}));
   formData.append("post_processing", String(options?.postProcessing ?? true));
@@ -577,6 +592,9 @@ export async function transcribeDual(
   formData.append("llm_model", options?.llmModel ?? "");
   formData.append("llm_api_key", options?.llmApiKey ?? "");
   formData.append("mode", options?.mode ?? "auto");
+  formData.append("mode_system_prompt", options?.modeSystemPrompt ?? "");
+  formData.append("dual_stt_primary_only", String(options?.dualSttPrimaryOnly ?? false));
+  formData.append("prism_flags", JSON.stringify(options?.prismFlags ?? {}));
 
   const apiBase = await base();
   let res: Response;
@@ -624,7 +642,7 @@ export async function transcribeDualStream(
   options: TranscribeOptions | undefined,
   onFirstDone: (raw: string, meta: { provider: string; confidence?: number; speakers?: string[] }) => void,
   onTranscribed: (primary: string, secondary: string, meta: { primaryProvider: string; secondaryProvider: string; primaryError?: string; secondaryError?: string }) => void,
-  onComplete: (transcript: string, isRaw: boolean) => void,
+  onComplete: (transcript: string, isRaw: boolean, mergeText?: string) => void | Promise<void>,
 ): Promise<void> {
   const formData = new FormData();
   formData.append("audio", audioBlob, audioBlob.type.includes("wav") ? "recording.wav" : "recording.webm");
@@ -640,6 +658,7 @@ export async function transcribeDualStream(
   formData.append("timeout", String(timeout));
   formData.append("stt_hint_prompt", sttHintPrompt);
   formData.append("user_system_prompt", options?.userSystemPrompt ?? "");
+  formData.append("prism_instructions", options?.prismInstructions ?? "");
   formData.append("domain", options?.domain ?? "general");
   formData.append("screen_context", JSON.stringify(options?.screenContext ?? {}));
   formData.append("post_processing", String(options?.postProcessing ?? true));
@@ -647,6 +666,9 @@ export async function transcribeDualStream(
   formData.append("llm_model", options?.llmModel ?? "");
   formData.append("llm_api_key", options?.llmApiKey ?? "");
   formData.append("mode", options?.mode ?? "auto");
+  formData.append("mode_system_prompt", options?.modeSystemPrompt ?? "");
+  formData.append("dual_stt_primary_only", String(options?.dualSttPrimaryOnly ?? false));
+  formData.append("prism_flags", JSON.stringify(options?.prismFlags ?? {}));
 
   const apiBase = await base();
   let res: Response;
@@ -702,7 +724,7 @@ export async function transcribeDualStream(
           });
         }
         if (event.stage === "complete") {
-          onComplete(event.transcript ?? "", event.raw === true);
+          await invokeStreamOnComplete(onComplete, event.transcript ?? "", event.raw === true, "transcribeDualStream", event.merge_text);
         }
       } catch (e) {
         if (e instanceof SyntaxError) continue;
@@ -714,8 +736,13 @@ export async function transcribeDualStream(
     try {
       const event = JSON.parse(buffer);
       if (event.stage === "error") throw new Error(event.error || "Dual STT stream error");
-      if (event.stage === "complete") onComplete(event.transcript ?? "", event.raw === true);
-    } catch { /* ignore parse errors on trailing data */ }
+      if (event.stage === "complete") {
+        await invokeStreamOnComplete(onComplete, event.transcript ?? "", event.raw === true, "transcribeDualStream", event.merge_text);
+      }
+    } catch (e) {
+      if (e instanceof SyntaxError) return;
+      throw e;
+    }
   }
 }
 
@@ -766,6 +793,7 @@ export async function transcribeMulti(
   formData.append("timeout", String(timeout));
   formData.append("stt_hint_prompt", sttHintPrompt);
   formData.append("user_system_prompt", options?.userSystemPrompt ?? "");
+  formData.append("prism_instructions", options?.prismInstructions ?? "");
   formData.append("domain", options?.domain ?? "general");
   formData.append("screen_context", JSON.stringify(options?.screenContext ?? {}));
   formData.append("post_processing", String(options?.postProcessing ?? true));
@@ -773,6 +801,9 @@ export async function transcribeMulti(
   formData.append("llm_model", options?.llmModel ?? "");
   formData.append("llm_api_key", options?.llmApiKey ?? "");
   formData.append("mode", options?.mode ?? "auto");
+  formData.append("mode_system_prompt", options?.modeSystemPrompt ?? "");
+  formData.append("dual_stt_primary_only", String(options?.dualSttPrimaryOnly ?? false));
+  formData.append("prism_flags", JSON.stringify(options?.prismFlags ?? {}));
 
   const apiBase = await base();
   let res: Response;
@@ -844,41 +875,6 @@ export async function testApiKey(
     throw new Error(body.message || body.error || `API error ${res.status}`);
   }
   return body as { success: boolean; message: string };
-}
-
-export interface InstallLocalResult {
-  success: boolean;
-  message: string;
-  restart_required?: boolean;
-}
-
-/** Install Local Whisper (faster-whisper) and download the given model. No terminal commands. Restart app after. */
-export async function installLocalWhisper(model: string = "tiny"): Promise<InstallLocalResult> {
-  const apiBase = await base();
-  const res = await fetch(`${apiBase}/stt/install-local-whisper`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ model }),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data.message || `Install failed: ${res.status}`);
-  }
-  return data;
-}
-
-/** Install IndicWhisper (transformers + model). No terminal commands. Restart app after. */
-export async function installIndicWhisper(): Promise<InstallLocalResult> {
-  const apiBase = await base();
-  const res = await fetch(`${apiBase}/stt/install-indic-whisper`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data.message || `Install failed: ${res.status}`);
-  }
-  return data;
 }
 
 // ── Snippets (voice template insertion) ────────────────────────────────────
@@ -958,3 +954,117 @@ export async function exportSnippets(): Promise<{ snippets: Snippet[] }> {
   if (!res.ok) throw new Error(`Export failed: ${res.status}`);
   return res.json();
 }
+
+// ── Ollama model management ──────────────────────────────────────────
+
+export async function getOllamaStatus(): Promise<{ available: boolean; models: string[] }> {
+  const apiBase = await base();
+  const res = await fetch(`${apiBase}/ollama/status`);
+  if (!res.ok) return { available: false, models: [] };
+  return res.json();
+}
+
+export async function pullOllamaModel(
+  model: string,
+  onProgress: (percent: number, status: string) => void,
+): Promise<void> {
+  const apiBase = await base();
+  const res = await fetch(`${apiBase}/ollama/pull`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ model }),
+  });
+
+  if (!res.ok) throw new Error(`Pull failed: ${res.status}`);
+  if (!res.body) throw new Error("No response body for pull stream");
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = lines.pop() || "";
+
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      try {
+        const obj = JSON.parse(line);
+        if (obj.error) throw new Error(obj.error);
+
+        const status = obj.status || "";
+        let percent = 0;
+        if (obj.total && obj.completed) {
+          percent = Math.round((obj.completed / obj.total) * 100);
+        } else if (status === "success") {
+          percent = 100;
+        }
+        onProgress(percent, status);
+      } catch (e) {
+        if (e instanceof Error && e.message.startsWith("Pull failed")) throw e;
+        // Skip malformed lines
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Command Mode
+// ---------------------------------------------------------------------------
+
+export interface CommandResult {
+  result: string;
+  command: string;
+  success: boolean;
+  error?: string;
+}
+
+export async function sendCommand(
+  audioBlob: Blob,
+  targetText: string,
+  appContext: string,
+  sttProvider: string,
+  sttModel: string,
+  sttLanguage: string,
+  sttApiKey: string,
+  llmProvider: string,
+  llmModel: string,
+  llmApiKey: string,
+  timeout: number = 30,
+): Promise<CommandResult> {
+  const apiBase = await base();
+  const fd = new FormData();
+  fd.append("audio", audioBlob, "command.wav");
+  fd.append("target_text", targetText);
+  fd.append("app_context", appContext);
+  fd.append("sample_rate", "16000");
+  fd.append("stt_provider", sttProvider);
+  fd.append("stt_model", sttModel);
+  fd.append("stt_language", sttLanguage);
+  fd.append("stt_api_key", sttApiKey);
+  fd.append("llm_provider", llmProvider);
+  fd.append("llm_model", llmModel);
+  fd.append("llm_api_key", llmApiKey);
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), (timeout + 30) * 1000);
+
+  try {
+    const res = await fetch(`${apiBase}/command`, {
+      method: "POST",
+      body: fd,
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      throw new Error(`Command endpoint returned ${res.status}`);
+    }
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+

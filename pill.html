@@ -21,16 +21,22 @@ html, body {
 
 body {
   background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0;
 }
 
+/* Fill the entire WebView (240×52) so no transparent “frame” shows around the pill on Windows WebView2. */
 .pill {
   width: 240px;
-  height: 44px;
-  background: rgba(10, 10, 16, 0.88);
-  backdrop-filter: blur(24px);
-  -webkit-backdrop-filter: blur(24px);
+  height: 52px;
+  box-sizing: border-box;
+  background: rgba(10, 10, 16, 0.94);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
   border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 22px;
+  border-radius: 26px;
   box-shadow: 0 4px 20px rgba(0, 0, 0, 0.45);
   display: flex;
   align-items: center;
@@ -134,6 +140,21 @@ body {
 
 .pill.recording {
   box-shadow: 0 4px 20px rgba(0, 0, 0, 0.45), 0 0 0 1.5px rgba(239, 68, 68, 0.5);
+}
+
+/* Command mode recording — blue accent */
+.pill.recording.command-mode {
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.45), 0 0 0 1.5px rgba(59, 130, 246, 0.6);
+}
+.pill.recording.command-mode .waveform span {
+  background: #3b82f6 !important;
+}
+.pill.recording.command-mode .icon-recording.active .waveform span {
+  background: #3b82f6 !important;
+}
+.pill.processing.command-mode,
+.pill.transcribing.command-mode {
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.45), 0 0 0 1.5px rgba(59, 130, 246, 0.5);
 }
 
 /* Processing spinner */

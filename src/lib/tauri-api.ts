@@ -1,18 +1,18 @@
 /**
- * Tauri v2 adapter implementing the same ElectronAPI interface.
+ * Tauri v2 adapter implementing the NativeAPI interface.
  * All consumer components (App.tsx, floating-widget.tsx, settings tabs)
- * work unchanged — they code against the ElectronAPI interface.
+ * work unchanged — they code against the NativeAPI interface.
  */
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { ElectronAPI, PillState, HistoryEntry } from "./electron";
+import type { NativeAPI, PillState, HistoryEntry } from "./native-api";
 
 // Track event listeners for cleanup — stores the Promise so off() can
 // await it even if listen() hasn't resolved yet (prevents race/leak).
 const listenerMap = new Map<string, Map<(...args: unknown[]) => void, Promise<UnlistenFn>>>();
 
-export const tauriAPI: ElectronAPI = {
+export const tauriAPI: NativeAPI = {
   getVersion: () => invoke<string>("get_version"),
 
   getBackendPort: () => invoke<number>("get_backend_port"),
@@ -38,10 +38,11 @@ export const tauriAPI: ElectronAPI = {
   writeToClipboard: (text: string) =>
     invoke<void>("write_to_clipboard", { text }),
 
-  pasteAtCursor: (text: string, keepInClipboard?: boolean) =>
+  pasteAtCursor: (text: string, keepInClipboard?: boolean, pasteMode?: string) =>
     invoke<{ success: boolean; fallback?: string }>("paste_at_cursor", {
       text,
       keepInClipboard: keepInClipboard ?? true,
+      pasteMode: pasteMode ?? null,
     }),
 
   getApiKey: (key: string) =>

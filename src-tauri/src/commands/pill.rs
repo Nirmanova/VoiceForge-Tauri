@@ -1,11 +1,29 @@
 use tauri::{AppHandle, Manager, Emitter, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_store::StoreExt;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const PILL_WIDTH: f64 = 240.0;
 const PILL_HEIGHT: f64 = 52.0;
 const EDGE_OFFSET: f64 = 24.0;
 const STORE_NAME: &str = "voiceforge-app.json";
 const PILL_POS_KEY: &str = "pillPosition";
+static PILL_VISIBLE: AtomicBool = AtomicBool::new(false);
+static PILL_SHOW_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PILL_HIDE_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn log_pill_lifecycle(tag: &str, extra: &str) {
+    let visible = PILL_VISIBLE.load(Ordering::Relaxed);
+    let show_count = PILL_SHOW_COUNT.load(Ordering::Relaxed);
+    let hide_count = PILL_HIDE_COUNT.load(Ordering::Relaxed);
+    log::info!(
+        "[pill-lifecycle] {} | visible={} show_count={} hide_count={} {}",
+        tag,
+        visible,
+        show_count,
+        hide_count,
+        extra
+    );
+}
 
 /// Ensure the pill window exists, creating it dynamically if needed.
 /// Returns the pill WebviewWindow handle.
@@ -96,6 +114,12 @@ pub fn save_pill_position(app: AppHandle, x: f64, y: f64) -> Result<(), String> 
 /// Show the pill window without stealing focus from the external app.
 #[tauri::command]
 pub fn show_pill(app: AppHandle) -> Result<(), String> {
+    if PILL_VISIBLE.load(Ordering::Relaxed) {
+        // Regression guard: repeated shows without hide are suspicious and can
+        // leave stale UI state in long-running sessions.
+        log::warn!("[pill-lifecycle] show requested while already visible");
+    }
+
     let pill = ensure_pill_window(&app)?;
 
     // Position at last saved position (or bottom-right fallback)
@@ -119,6 +143,10 @@ pub fn show_pill(app: AppHandle) -> Result<(), String> {
         let _ = pill.show();
     }
 
+    PILL_VISIBLE.store(true, Ordering::Relaxed);
+    PILL_SHOW_COUNT.fetch_add(1, Ordering::Relaxed);
+    log_pill_lifecycle("show", "");
+
     // Emit show event so the pill JS resets its state
     let _ = pill.emit("pill:show", ());
 
@@ -132,7 +160,8 @@ pub fn update_pill_state(app: AppHandle, state: serde_json::Value) -> Result<(),
     if let Some(pill) = app.get_webview_window("pill") {
         // Auto-show if recording starts and pill is currently hidden
         if let Some(s) = state.get("state").and_then(|v| v.as_str()) {
-            if s == "recording" && !pill.is_visible().unwrap_or(true) {
+            if s == "recording" && !PILL_VISIBLE.load(Ordering::Relaxed) {
+                log_pill_lifecycle("auto-show-from-recording", "");
                 show_pill(app.clone())?;
             }
         }
@@ -143,14 +172,47 @@ pub fn update_pill_state(app: AppHandle, state: serde_json::Value) -> Result<(),
 
 #[tauri::command]
 pub fn hide_pill(app: AppHandle) -> Result<(), String> {
-    if let Some(pill) = app.get_webview_window("pill") {
-        let _ = pill.emit("pill:hide-request", ());
-        // Hide after animation delay
-        let pill_clone = pill.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-            let _ = pill_clone.hide();
-        });
+    if !PILL_VISIBLE.load(Ordering::Relaxed) {
+        // Regression guard: if this happens repeatedly, hide timers are likely
+        // firing out of order or visibility state has drifted.
+        log::warn!("[pill-lifecycle] hide requested while already hidden");
     }
+
+    if let Some(pill) = app.get_webview_window("pill") {
+        #[cfg(windows)]
+        {
+            use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+            use windows::Win32::Foundation::HWND;
+
+            // Mirror show_pill's native ShowWindow call so visibility stays reliable
+            // across repeated show/hide cycles on WebView2.
+            if let Ok(hwnd) = pill.hwnd() {
+                unsafe {
+                    let _ = ShowWindow(HWND(hwnd.0 as *mut _), SW_HIDE);
+                }
+            } else {
+                let _ = pill.hide();
+            }
+        }
+
+        #[cfg(not(windows))]
+        {
+            // Hide immediately. A delayed hide left an invisible WebView2 window on screen that
+            // still received clicks and showed the system window menu (minimize / maximize / close).
+            let _ = pill.hide();
+        }
+    }
+    PILL_VISIBLE.store(false, Ordering::Relaxed);
+    PILL_HIDE_COUNT.fetch_add(1, Ordering::Relaxed);
+    let show_count = PILL_SHOW_COUNT.load(Ordering::Relaxed);
+    let hide_count = PILL_HIDE_COUNT.load(Ordering::Relaxed);
+    if hide_count > show_count {
+        log::warn!(
+            "[pill-lifecycle] hide_count exceeded show_count ({} > {})",
+            hide_count,
+            show_count
+        );
+    }
+    log_pill_lifecycle("hide", "");
     Ok(())
 }

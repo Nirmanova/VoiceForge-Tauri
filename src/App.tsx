@@ -1,6 +1,6 @@
 import { useState, useEffect, Component, type ReactNode } from "react";
 import type { HistoryEntry } from "@/types";
-import { FloatingWidget } from "@/components/floating-widget";
+import { HomeThreeSections } from "@/components/mode-section-cards";
 import { SettingsWindow } from "@/components/settings/settings-window";
 import { Toaster } from "sonner";
 import { checkHealth } from "@/lib/api-client";
@@ -8,10 +8,11 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { useSettingsStore } from "@/stores/settings-store";
 import { BUILTIN_MODE_IDS } from "@/lib/constants";
 import { useHistoryStore } from "@/stores/history-store";
-import { isElectron, electronAPI } from "@/lib/electron";
+import { isNativeApp, nativeAPI } from "@/lib/native-api";
 import { Button } from "@/components/ui/button";
 import { Download } from "lucide-react";
 import { toast } from "sonner";
+import { toBackendAccelerator } from "@/lib/hotkey";
 
 class ErrorBoundary extends Component<{ children: ReactNode }, { error: Error | null }> {
   state = { error: null as Error | null };
@@ -32,7 +33,7 @@ class ErrorBoundary extends Component<{ children: ReactNode }, { error: Error | 
 
 /** Load history from Electron backend into Zustand store. */
 function loadElectronHistory() {
-  if (!isElectron()) return;
+  if (!isNativeApp()) return;
   import("@/lib/api-client").then(({ getHistoryApi }) => getHistoryApi("", 50))
     .then((rows: any[]) => {
       if (!rows?.length) return;
@@ -67,15 +68,26 @@ function App() {
     userChoice: Promise<{ outcome: "accepted" | "dismissed" }>;
   }
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
-  const hotkeys = useSettingsStore((s: ReturnType<typeof useSettingsStore.getState>) => s.hotkeys);
+  useEffect(() => {
+    if (backendStatus !== "online") return;
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) return;
+    let cancelled = false;
+    void import("@/components/floating-widget").then((mod) => {
+      if (!cancelled) void mod.warmUpMicrophone();
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [backendStatus]);
 
   useEffect(() => {
     const check = async () => {
       try {
         await checkHealth();
         setBackendStatus("online");
-        if (isElectron()) {
-          const api = electronAPI();
+        void import("@/components/floating-widget").then((m) => m.markBackendHealthOk?.());
+        if (isNativeApp()) {
+          const api = nativeAPI();
           // One-time migration: write keys from old localStorage to keytar
           const pending = (window as unknown as { __pendingKeytarMigration?: Record<string, string> }).__pendingKeytarMigration;
           if (pending && typeof pending === "object") {
@@ -99,9 +111,8 @@ function App() {
             "elevenlabs",
             "gemini",
             "anthropic",
-            "local_whisper",
-            "indic_whisper",
             "deepgram",
+            "perplexity",
           ] as const;
           for (const provider of KEY_PROVIDERS) {
             try {
@@ -114,7 +125,7 @@ function App() {
             }
           }
         }
-        if (isElectron()) {
+        if (isNativeApp()) {
           import("@/lib/api-client").then(({ cleanupHistoryApi }) => {
             const retention = useSettingsStore.getState().historyRetentionDays ?? 0;
             if (retention > 0) cleanupHistoryApi(retention).catch(() => {});
@@ -126,7 +137,7 @@ function App() {
       }
     };
     // In Electron, backend may be started by .bat slightly after window opens; give it a moment before first check
-    const initialDelay = isElectron() ? 1500 : 0;
+    const initialDelay = isNativeApp() ? 1500 : 0;
     const initialTimer = setTimeout(check, initialDelay);
     const interval = setInterval(check, 30000);
     return () => {
@@ -176,8 +187,8 @@ function App() {
   }, []);
 
   useEffect(() => {
-    if (!isElectron()) return;
-    const api = electronAPI();
+    if (!isNativeApp()) return;
+    const api = nativeAPI();
     const onOpenSettings = () => setSettingsOpen(true);
     const onOpenHistory = () => setSettingsOpen(true);
     api?.on?.("open-settings", onOpenSettings);
@@ -204,6 +215,9 @@ function App() {
     (window as unknown as { voiceforgeCheckLayout?: () => unknown }).voiceforgeCheckLayout = checkLayout;
     const t = setTimeout(() => { checkLayout(); }, 1500);
     const onKey = (e: KeyboardEvent) => {
+      if ((window as Window & { __VF_HOTKEY_CAPTURE_ACTIVE?: boolean }).__VF_HOTKEY_CAPTURE_ACTIVE) {
+        return;
+      }
       if (e.ctrlKey && e.shiftKey && e.key === "D") {
         e.preventDefault();
         checkLayout();
@@ -229,18 +243,34 @@ function App() {
     }
   }, []);
 
-  // Sync hotkeys to Electron on load (Electron uses its own store)
+  const hotkeysForShell = useSettingsStore((s) => s.hotkeys);
+
+  // Sync hotkeys to desktop shell when settings change (includes persist rehydrate)
   useEffect(() => {
-    if (!isElectron() || !electronAPI()?.updateHotkeys) return;
-    const h = useSettingsStore.getState().hotkeys;
-    electronAPI()!.updateHotkeys({
-      toggleRecording: h.toggleRecording,
-      cycleMode: h.cycleMode,
-      reprocess: h.reprocess,
-      toggleDualSTT: h.toggleDualSTT,
-      cancel: h.cancelRecording,
-    });
-  }, []);
+    if (!isNativeApp() || !nativeAPI()?.updateHotkeys) return;
+    const h = hotkeysForShell;
+    const backendRuntime = "tauri";
+    const payload = {
+      toggleRecording: toBackendAccelerator(h.toggleRecording, backendRuntime),
+      cycleMode: toBackendAccelerator(h.cycleMode, backendRuntime),
+      reprocess: toBackendAccelerator(h.reprocess, backendRuntime),
+      toggleDualSTT: toBackendAccelerator(h.toggleDualSTT, backendRuntime),
+      cancel: toBackendAccelerator(h.cancelRecording, backendRuntime),
+      recordingTriggerMode: h.recordingTriggerMode,
+      quickCorrect: h.quickCorrect ? toBackendAccelerator(h.quickCorrect, backendRuntime) : "",
+      commandMode: h.commandMode ? toBackendAccelerator(h.commandMode, backendRuntime) : "",
+    };
+    nativeAPI()!
+      .updateHotkeys(payload)
+      .then((r) => {
+        if (r?.ok === false) {
+          console.warn("[VoiceForge] Initial hotkey sync failed: could not register", r.failed);
+        }
+      })
+      .catch((e) => {
+        console.warn("[VoiceForge] Initial hotkey sync failed:", e);
+      });
+  }, [hotkeysForShell]);
 
   const handleInstall = async () => {
     if (!installPrompt) return;
@@ -282,7 +312,7 @@ function App() {
                 />
                 <h1 className="text-lg font-bold">VoiceForge</h1>
               </div>
-              <span className="text-xs text-muted-foreground">AI Speech-to-Text · Developed by CA Hemant Bajaj</span>
+              <span className="text-sm text-muted-foreground">AI Speech-to-Text · Developed by <span className="font-semibold text-foreground/80">CA Hemant Bajaj</span></span>
             </div>
             <div className="flex items-center gap-3">
               {installPrompt && (
@@ -311,39 +341,12 @@ function App() {
             </div>
           </header>
 
-          <main className="flex-1 flex items-start justify-center p-6 overflow-y-auto min-h-0">
-            <div className="w-full max-w-3xl py-4">
-              <FloatingWidget
-                onOpenSettings={() => setSettingsOpen(true)}
-                regenerateEntry={regenerateEntry}
-                onRegenerateEntryHandled={() => setRegenerateEntry(null)}
-              />
-
-              <p className="mt-6 text-center text-xs text-muted-foreground">
-                <kbd className="px-1 py-0.5 bg-secondary text-secondary-foreground rounded text-[11px] font-mono">{hotkeys.toggleRecording}</kbd> record
-                {" · "}
-                <kbd className="px-1 py-0.5 bg-secondary text-secondary-foreground rounded text-[11px] font-mono">{hotkeys.cycleMode}</kbd> mode
-                {" · "}
-                <kbd className="px-1 py-0.5 bg-secondary text-secondary-foreground rounded text-[11px] font-mono">{hotkeys.reprocess}</kbd> reprocess
-                {" · "}
-                <kbd className="px-1 py-0.5 bg-secondary text-secondary-foreground rounded text-[11px] font-mono">{hotkeys.toggleDualSTT}</kbd> dual STT
-                {" · "}
-                <kbd className="px-1 py-0.5 bg-secondary text-secondary-foreground rounded text-[11px] font-mono">{hotkeys.cancelRecording ?? "Esc"}</kbd> cancel
-              </p>
-
-              <div className="mt-10 flex justify-center">
-                <div className="flex items-center gap-3 px-5 py-2.5 rounded-full bg-card border border-border/60 shadow-sm">
-                  <div className="w-8 h-8 rounded-lg bg-primary/15 flex items-center justify-center shrink-0">
-                    <img src="/icon-192.png" alt="VoiceForge" className="w-6 h-6 rounded object-contain" />
-                  </div>
-                  <span className="text-sm font-medium text-muted-foreground tracking-wide">
-                    Developed by{" "}
-                    <span className="text-foreground font-semibold">CA Hemant Bajaj</span>,{" "}
-                    <span className="text-foreground font-semibold">India</span>
-                  </span>
-                </div>
-              </div>
-            </div>
+          <main className="flex-1 flex items-start justify-center p-8 overflow-y-auto min-h-0">
+            <HomeThreeSections
+              onOpenSettings={() => setSettingsOpen(true)}
+              regenerateEntry={regenerateEntry}
+              onRegenerateEntryHandled={() => setRegenerateEntry(null)}
+            />
           </main>
 
           <SettingsWindow

@@ -66,12 +66,50 @@ pub fn send_ctrl_v() -> Result<bool, String> {
         .map_err(|e| format!("Failed to create enigo: {}", e))?;
 
     // Small delay for stability
-    std::thread::sleep(std::time::Duration::from_millis(50));
+    std::thread::sleep(std::time::Duration::from_millis(10));
 
     enigo.key(Key::Control, Direction::Press)
         .map_err(|e| format!("ctrl press: {}", e))?;
     enigo.key(Key::Unicode('v'), Direction::Click)
         .map_err(|e| format!("v click: {}", e))?;
+    enigo.key(Key::Control, Direction::Release)
+        .map_err(|e| format!("ctrl release: {}", e))?;
+
+    Ok(true)
+}
+
+/// Copy selection in the focused window — used by command mode to capture selected text.
+pub fn send_ctrl_c() -> Result<bool, String> {
+    use enigo::{Enigo, Key, Keyboard, Settings, Direction};
+
+    let mut enigo = Enigo::new(&Settings::default())
+        .map_err(|e| format!("Failed to create enigo: {}", e))?;
+
+    std::thread::sleep(std::time::Duration::from_millis(10));
+
+    enigo.key(Key::Control, Direction::Press)
+        .map_err(|e| format!("ctrl press: {}", e))?;
+    enigo.key(Key::Unicode('c'), Direction::Click)
+        .map_err(|e| format!("c click: {}", e))?;
+    enigo.key(Key::Control, Direction::Release)
+        .map_err(|e| format!("ctrl release: {}", e))?;
+
+    Ok(true)
+}
+
+/// Undo one edit step — replaces optimistic raw paste with polished text.
+pub fn send_ctrl_z() -> Result<bool, String> {
+    use enigo::{Enigo, Key, Keyboard, Settings, Direction};
+
+    let mut enigo = Enigo::new(&Settings::default())
+        .map_err(|e| format!("Failed to create enigo: {}", e))?;
+
+    std::thread::sleep(std::time::Duration::from_millis(10));
+
+    enigo.key(Key::Control, Direction::Press)
+        .map_err(|e| format!("ctrl press: {}", e))?;
+    enigo.key(Key::Unicode('z'), Direction::Click)
+        .map_err(|e| format!("z click: {}", e))?;
     enigo.key(Key::Control, Direction::Release)
         .map_err(|e| format!("ctrl release: {}", e))?;
 

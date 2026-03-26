@@ -1,23 +1,22 @@
 import asyncio
 import json as _json
 import os
-import sys
-import shutil
 import time
 import uuid
 import tempfile
-from pathlib import Path
-from fastapi import APIRouter, UploadFile, File, Form, Body, Request, HTTPException
+from fastapi import APIRouter, UploadFile, File, Form, Request, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
-from services.stt import sarvam, elevenlabs, openai_stt, gemini_stt, groq_stt, local_whisper, indic_whisper, assemblyai_stt, deepgram
+from services.stt import sarvam, elevenlabs, openai_stt, gemini_stt, groq_stt, assemblyai_stt, deepgram
 from services.stt.hint_prompt_formatter import format_hint_prompt
 from services.audio_processor import encode_audio_for_provider
-from services.prism import build_prism_prompt
-from services.prism_llm import call_prism_llm
+from services.prism import build_prism_prompt, build_merge_prompt, build_format_prompt
+from services.prism_llm import call_prism_llm, get_merge_timeout, get_format_timeout
 from services.correction_service import load_corrections
 from services.snippet_service import apply_snippets
+from services.acoustic_cleanup import strip_sound_event_parentheticals
+from services.prism_image import downscale_screenshot_for_prism
 from services.language_map import map_language
-from services.stt_merge import STTResult, merge_transcripts, confidence_from_provider_result
+
 from config import VOICEFORGE_MKDTEMP_PREFIX
 import logging
 
@@ -26,9 +25,26 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
+def _finalize_output(text: str) -> str:
+    """Snippet expansion (post-PRISM). Acoustic cleanup already applied pre-PRISM."""
+    return apply_snippets(text or "")
+
+
 def _ms_since(start: float) -> float:
     """Milliseconds elapsed since `start` (from time.perf_counter())."""
     return round((time.perf_counter() - start) * 1000, 1)
+
+
+def _needs_llm_api_key(llm_provider: str, llm_api_key: str) -> bool:
+    """Return True if LLM processing should be skipped due to missing API key.
+    Ollama (local) does not need an API key."""
+    if (llm_provider or "").strip().lower() == "ollama":
+        return False  # Ollama runs locally, no key needed
+    return not llm_api_key
+
+
+def _truthy_form(val: str) -> bool:
+    return (val or "").strip().lower() in ("true", "1", "yes")
 
 # Max upload size: 50 MB
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
@@ -41,11 +57,32 @@ STT_PROVIDER_TIMEOUTS = {
     "groq": 12.0,
     "openai": 12.0,
     "gemini": 12.0,
-    "local_whisper": 20.0,
-    "indic_whisper": 20.0,
     "deepgram": 12.0,
 }
 DEFAULT_STT_TIMEOUT = 12.0
+
+# ── PRISM feature flags (granular component toggles) ───────────────────
+_PRISM_FLAG_DEFAULTS = {
+    "prismInstructions": True,
+    "domainVocabulary": True,
+    "customVocabulary": True,
+    "learnedCorrections": True,
+    "userProfile": True,
+    "screenContext": True,
+    "screenshot": True,
+    "outputMode": True,
+    "singlePassPrism": False,
+}
+
+
+def _parse_prism_flags(raw: str) -> dict:
+    """Parse prism_flags JSON from form data. Missing keys get defaults (all enabled)."""
+    try:
+        flags = _json.loads(raw) if raw else {}
+    except (_json.JSONDecodeError, TypeError):
+        flags = {}
+    return {k: flags.get(k, v) for k, v in _PRISM_FLAG_DEFAULTS.items()}
+
 
 # Retry config for transient errors (503, 429, timeouts)
 MAX_RETRIES = 1
@@ -67,6 +104,154 @@ def _is_retryable_error(result: dict) -> bool:
     if any(phrase in err_lower for phrase in ("service unavailable", "too many requests", "rate limit", "overloaded")):
         return True
     return False
+
+
+# ── Two-pass PRISM pipeline (dual/multi STT) ─────────────────────────────
+
+async def _run_two_pass_prism(
+    # Merge Pass inputs
+    user_system_prompt: str,
+    domain: str,
+    transcript_a: str,
+    transcript_b: str,
+    transcript_c: str | None,
+    learned_corrections: list | None,
+    provider_a: str | None,
+    provider_b: str | None,
+    provider_c: str | None,
+    confidence_a: float | None,
+    confidence_b: float | None,
+    confidence_c: float | None,
+    language: str,
+    user_dictionary: list | None,
+    prism_instructions: str,
+    # Format Pass inputs
+    mode: str,
+    screen_context: dict | None,
+    screenshot_base64: str | None,
+    mode_system_prompt: str,
+    # LLM config
+    llm_provider: str,
+    llm_api_key: str,
+    llm_model: str | None,
+    http_client,
+    # Fallback
+    raw_transcript: str,
+    # Feature flags
+    prism_flags: dict | None = None,
+) -> dict:
+    """
+    Two-pass PRISM pipeline for dual/multi STT:
+      Pass 1 (Merge): word selection + transcript merging (no mode/screen/screenshot)
+      Pass 2 (Format): mode-based formatting of merged text (no merge rules/vocabulary)
+
+    Returns dict with: final_text, is_raw, merge_text, merge_ms, format_ms, merge_path
+    """
+    t_start = time.perf_counter()
+
+    # ── Pass 1: Merge ─────────────────────────────────────────────────
+    merge_system, merge_user = build_merge_prompt(
+        user_system_prompt=user_system_prompt,
+        domain=domain,
+        transcript_a=transcript_a,
+        transcript_b=transcript_b,
+        transcript_c=transcript_c,
+        learned_corrections=learned_corrections,
+        provider_a=provider_a,
+        provider_b=provider_b,
+        provider_c=provider_c,
+        confidence_a=confidence_a,
+        confidence_b=confidence_b,
+        confidence_c=confidence_c,
+        language=language,
+        user_dictionary=user_dictionary,
+        prism_instructions=prism_instructions,
+        prism_flags=prism_flags,
+    )
+
+    try:
+        merge_result = await call_prism_llm(
+            provider=llm_provider,
+            api_key=llm_api_key,
+            system_prompt=merge_system,
+            user_message=merge_user,
+            model=llm_model or None,
+            http_client=http_client,
+            screenshot_base64=None,  # No screenshot in merge pass
+            timeout=get_merge_timeout(llm_provider),
+        )
+    except Exception as exc:
+        logger.error("[PRISM Merge Pass] Failed: %s", exc)
+        merge_result = ""
+
+    t_merge = time.perf_counter()
+    merge_ms = round((t_merge - t_start) * 1000, 1)
+
+    # Fallback: if merge failed, use raw transcript for format pass
+    merge_input = merge_result if merge_result else raw_transcript
+    merge_succeeded = bool(merge_result)
+
+    logger.info("[PRISM Merge Pass] %s (%.1fms) input_a=%d chars, input_b=%d chars → output=%d chars",
+                "OK" if merge_succeeded else "FAILED",
+                merge_ms,
+                len(transcript_a or ""), len(transcript_b or ""),
+                len(merge_result))
+    logger.debug("[PRISM Merge Pass] Output: %.200s", merge_result[:200] if merge_result else "(empty)")
+
+    # ── Pass 2: Format ────────────────────────────────────────────────
+    format_system, format_user, format_screenshot = build_format_prompt(
+        merged_text=merge_input,
+        mode=mode,
+        screen_context=screen_context,
+        user_system_prompt=user_system_prompt,
+        language=language,
+        screenshot_base64=screenshot_base64,
+        mode_system_prompt=mode_system_prompt,
+        prism_flags=prism_flags,
+    )
+
+    logger.info("[PRISM Format Pass] Preparing: mode=%s, mode_instructions=%d chars",
+                mode, len(mode_system_prompt or ""))
+    if not (mode_system_prompt or "").strip():
+        logger.warning("[PRISM Format Pass] mode_system_prompt is EMPTY — format pass will use default mode definition")
+    logger.debug("[PRISM Format Pass] System prompt: %.500s", format_system[:500])
+    logger.debug("[PRISM Format Pass] User message (first 500): %.500s", format_user[:500])
+
+    try:
+        format_result = await call_prism_llm(
+            provider=llm_provider,
+            api_key=llm_api_key,
+            system_prompt=format_system,
+            user_message=format_user,
+            model=llm_model or None,
+            http_client=http_client,
+            screenshot_base64=format_screenshot,
+            timeout=get_format_timeout(llm_provider),
+        )
+    except Exception as exc:
+        logger.error("[PRISM Format Pass] Failed: %s", exc)
+        format_result = ""
+
+    t_format = time.perf_counter()
+    format_ms = round((t_format - t_merge) * 1000, 1)
+
+    format_succeeded = bool(format_result)
+    logger.info("[PRISM Format Pass] %s (%.1fms) mode=%s, input=%d chars → output=%d chars",
+                "OK" if format_succeeded else "FAILED",
+                format_ms, mode,
+                len(merge_input), len(format_result))
+    logger.debug("[PRISM Format Pass] Output: %.200s", format_result[:200] if format_result else "(empty)")
+
+    # Determine final output and merge_path
+    if format_result:
+        if merge_succeeded:
+            return {"final_text": format_result, "is_raw": False, "merge_text": merge_result, "merge_ms": merge_ms, "format_ms": format_ms, "merge_path": "two_pass"}
+        else:
+            return {"final_text": format_result, "is_raw": False, "merge_text": raw_transcript, "merge_ms": merge_ms, "format_ms": format_ms, "merge_path": "format_only"}
+    elif merge_succeeded:
+        return {"final_text": merge_result, "is_raw": False, "merge_text": merge_result, "merge_ms": merge_ms, "format_ms": format_ms, "merge_path": "merge_only"}
+    else:
+        return {"final_text": raw_transcript, "is_raw": True, "merge_text": raw_transcript, "merge_ms": merge_ms, "format_ms": format_ms, "merge_path": None}
 
 
 def _effective_stt_timeout(provider: str, timeout: int) -> float:
@@ -98,6 +283,7 @@ def _stt_coro_factory(
 
     def factory():
         if provider_lower == "sarvam":
+            sarvam_mode = "auto" if (mode or "").strip().lower() == "custom" else mode
             return provider_module.transcribe(
                 upload_path,
                 model,
@@ -105,7 +291,7 @@ def _stt_coro_factory(
                 api_key,
                 dict_entries,
                 timeout,
-                selected_mode=mode,
+                selected_mode=sarvam_mode,
                 stt_hint_prompt=formatted_hint,
             )
         if provider_lower in ("openai", "groq", "assemblyai"):
@@ -123,7 +309,7 @@ def _stt_coro_factory(
             upload_path,
             model,
             language,
-            api_key if provider_lower not in ("local_whisper", "indic_whisper") else (api_key or ""),
+            api_key,
             dict_entries,
             timeout,
             stt_hint_prompt=formatted_hint,
@@ -208,6 +394,43 @@ def _cleanup_paths(paths: list[str]):
             pass
 
 
+def _split_vf_screen_context(screen_context: str) -> tuple[dict, dict]:
+    try:
+        full = _json.loads(screen_context) if screen_context else {}
+    except Exception:
+        return {}, {}
+    if not isinstance(full, dict):
+        return {}, {}
+    meta: dict = {}
+    clean: dict = {}
+    for k, v in full.items():
+        if isinstance(k, str) and k.startswith("_vf_"):
+            meta[k] = v
+        else:
+            clean[k] = v
+    return clean, meta
+
+
+def _extract_screenshot(ctx: dict) -> str | None:
+    """Extract screenshot base64 from screen_context, if available."""
+    screen = ctx.get("screen")
+    if isinstance(screen, dict):
+        b64 = screen.get("imageBase64") or screen.get("image_base64")
+        if isinstance(b64, str) and len(b64) > 100:
+            return b64
+    return None
+
+
+def _prism_screenshot_b64(ctx: dict) -> str | None:
+    """Screenshot for vision PRISM — downscaled JPEG base64 for faster API round-trips."""
+    raw = _extract_screenshot(ctx)
+    if not raw:
+        return None
+    shrunk = downscale_screenshot_for_prism(raw)
+    return shrunk if shrunk else raw
+
+
+
 @router.post("/transcribe")
 async def transcribe(
     request: Request,
@@ -220,6 +443,7 @@ async def transcribe(
     timeout: int = Form(60),
     stt_hint_prompt: str = Form(""),
     user_system_prompt: str = Form(""),
+    prism_instructions: str = Form(""),
     domain: str = Form("general"),
     screen_context: str = Form("{}"),
     post_processing: str = Form("true"),
@@ -227,6 +451,8 @@ async def transcribe(
     llm_model: str = Form(""),
     llm_api_key: str = Form(""),
     mode: str = Form("auto"),
+    mode_system_prompt: str = Form(""),
+    prism_flags: str = Form("{}"),
 ):
     t0 = time.perf_counter()
     provider_lower = (provider or "").strip().lower()
@@ -263,8 +489,6 @@ async def transcribe(
             "openai": openai_stt,
             "gemini": gemini_stt,
             "groq": groq_stt,
-            "local_whisper": local_whisper,
-            "indic_whisper": indic_whisper,
             "assemblyai": assemblyai_stt,
             "deepgram": deepgram,
         }
@@ -303,7 +527,7 @@ async def transcribe(
                 content={"error": result["error"], "transcript": result.get("transcript", "")}
             )
 
-        raw_transcript = result.get("transcript", "")
+        raw_transcript = strip_sound_event_parentheticals(result.get("transcript", ""))
 
         # ── PRISM pipeline ───────────────────────────────────────────────────
         do_post_process = post_processing.strip().lower() in ("true", "1", "yes")
@@ -311,27 +535,25 @@ async def transcribe(
         if not do_post_process or mode == "raw":
             timing = {"upload_ms": round((t_upload - t0) * 1000, 1), "encode_ms": round((t_encode - t_upload) * 1000, 1), "stt_ms": round((t_stt - t_encode) * 1000, 1), "total_ms": _ms_since(t0)}
             logger.info("[STT timing] /transcribe (raw) %s", timing)
-            return JSONResponse({"transcript": raw_transcript, "raw": True, "timing": timing})
+            return JSONResponse({"transcript": _finalize_output(raw_transcript), "raw": True, "timing": timing})
 
-        if not llm_api_key:
+        if _needs_llm_api_key(llm_provider, llm_api_key):
             logger.warning("[PRISM] Skipped in /transcribe: no LLM API key configured (provider=%s)", llm_provider)
             return JSONResponse({
-                "transcript": raw_transcript,
+                "transcript": _finalize_output(raw_transcript),
                 "raw": True,
                 "warning": "No LLM API key configured. Returning raw transcript.",
             })
 
-        try:
-            ctx = _json.loads(screen_context) if screen_context else {}
-        except Exception:
-            ctx = {}
+        ctx_clean, vf_meta = _split_vf_screen_context(screen_context)
+        flags = _parse_prism_flags(prism_flags)
 
         corrections = load_corrections()
-        system_p, user_msg = build_prism_prompt(
+        system_p, user_msg, screenshot_b64 = build_prism_prompt(
             user_system_prompt=user_system_prompt,
             domain=domain,
             mode=mode,
-            screen_context=ctx,
+            screen_context=ctx_clean,
             transcript_a=raw_transcript,
             transcript_b=None,
             transcript_c=None,
@@ -343,6 +565,11 @@ async def transcribe(
             confidence_b=None,
             confidence_c=None,
             language=language,
+            screenshot_base64=_prism_screenshot_b64(ctx_clean),
+            mode_system_prompt=mode_system_prompt,
+            user_dictionary=dict_entries,
+            prism_instructions=prism_instructions,
+            prism_flags=flags,
         )
 
         try:
@@ -352,6 +579,8 @@ async def transcribe(
                 system_prompt=system_p,
                 user_message=user_msg,
                 model=llm_model or None,
+                http_client=http_client,
+                screenshot_base64=screenshot_b64,
             )
         except Exception as exc:
             logger.error("[PRISM] LLM call failed in /transcribe: %s", exc)
@@ -371,13 +600,13 @@ async def transcribe(
         if not prism_result:
             logger.error("[PRISM] Empty result in /transcribe — returning raw transcript (provider=%s, model=%s)", llm_provider, llm_model)
             return JSONResponse({
-                "transcript": raw_transcript,
+                "transcript": _finalize_output(raw_transcript),
                 "raw": True,
                 "warning": "PRISM LLM call failed. Returning raw transcript.",
                 "timing": timing,
             })
 
-        final_text = apply_snippets(prism_result)
+        final_text = _finalize_output(prism_result)
         return JSONResponse({"transcript": final_text, "raw": False, "timing": timing})
     except Exception as e:
         return JSONResponse(
@@ -400,6 +629,7 @@ async def transcribe_stream(
     timeout: int = Form(60),
     stt_hint_prompt: str = Form(""),
     user_system_prompt: str = Form(""),
+    prism_instructions: str = Form(""),
     domain: str = Form("general"),
     screen_context: str = Form("{}"),
     post_processing: str = Form("true"),
@@ -407,6 +637,8 @@ async def transcribe_stream(
     llm_model: str = Form(""),
     llm_api_key: str = Form(""),
     mode: str = Form("auto"),
+    mode_system_prompt: str = Form(""),
+    prism_flags: str = Form("{}"),
 ):
     """
     Two-stage streaming transcription endpoint.
@@ -454,8 +686,6 @@ async def transcribe_stream(
                 "openai": openai_stt,
                 "gemini": gemini_stt,
                 "groq": groq_stt,
-                "local_whisper": local_whisper,
-                "indic_whisper": indic_whisper,
                 "assemblyai": assemblyai_stt,
                 "deepgram": deepgram,
             }
@@ -491,7 +721,7 @@ async def transcribe_stream(
                 yield _json.dumps({"stage": "error", "error": result["error"]}) + "\n"
                 return
 
-            raw_transcript = result.get("transcript", "")
+            raw_transcript = strip_sound_event_parentheticals(result.get("transcript", ""))
 
             # Emit raw immediately — frontend shows this within 0.5-2s
             yield _json.dumps({
@@ -509,25 +739,23 @@ async def transcribe_stream(
             if not do_post_process or mode == "raw":
                 timing = {"upload_ms": round((t_upload - t0) * 1000, 1), "stt_ms": round((t_stt - t_upload) * 1000, 1), "total_ms": _ms_since(t0)}
                 logger.info("[STT timing] /transcribe-stream (raw) %s", timing)
-                yield _json.dumps({"stage": "complete", "transcript": raw_transcript, "raw": True, "timing": timing}) + "\n"
+                yield _json.dumps({"stage": "complete", "transcript": _finalize_output(raw_transcript), "raw": True, "timing": timing}) + "\n"
                 return
-            if not llm_api_key:
+            if _needs_llm_api_key(llm_provider, llm_api_key):
                 timing = {"upload_ms": round((t_upload - t0) * 1000, 1), "stt_ms": round((t_stt - t_upload) * 1000, 1), "total_ms": _ms_since(t0)}
                 logger.warning("[PRISM] Skipped in /transcribe-stream: no LLM API key (provider=%s)", llm_provider)
-                yield _json.dumps({"stage": "complete", "transcript": raw_transcript, "raw": True, "timing": timing}) + "\n"
+                yield _json.dumps({"stage": "complete", "transcript": _finalize_output(raw_transcript), "raw": True, "timing": timing}) + "\n"
                 return
 
-            try:
-                ctx = _json.loads(screen_context) if screen_context else {}
-            except Exception:
-                ctx = {}
+            ctx_clean, vf_meta = _split_vf_screen_context(screen_context)
+            flags = _parse_prism_flags(prism_flags)
 
             corrections = load_corrections()
-            system_p, user_msg = build_prism_prompt(
+            system_p, user_msg, screenshot_b64 = build_prism_prompt(
                 user_system_prompt=user_system_prompt,
                 domain=domain,
                 mode=mode,
-                screen_context=ctx,
+                screen_context=ctx_clean,
                 transcript_a=raw_transcript,
                 transcript_b=None,
                 transcript_c=None,
@@ -539,6 +767,11 @@ async def transcribe_stream(
                 confidence_b=None,
                 confidence_c=None,
                 language=language,
+                screenshot_base64=_prism_screenshot_b64(ctx_clean),
+                mode_system_prompt=mode_system_prompt,
+                user_dictionary=dict_entries,
+                prism_instructions=prism_instructions,
+                prism_flags=flags,
             )
 
             try:
@@ -548,13 +781,15 @@ async def transcribe_stream(
                     system_prompt=system_p,
                     user_message=user_msg,
                     model=llm_model or None,
+                    http_client=http_client,
+                    screenshot_base64=screenshot_b64,
                 )
             except Exception as exc:
                 logger.error("[PRISM] LLM call failed in /transcribe-stream: %s", exc)
                 prism_result = ""
 
             t_prism = time.perf_counter()
-            final_text = apply_snippets(prism_result) if prism_result else raw_transcript
+            final_text = _finalize_output(prism_result) if prism_result else _finalize_output(raw_transcript)
             timing = {
                 "upload_ms": round((t_upload - t0) * 1000, 1),
                 "stt_ms": round((t_stt - t_upload) * 1000, 1),
@@ -594,6 +829,7 @@ async def transcribe_dual(
     timeout: int = Form(60),
     stt_hint_prompt: str = Form(""),
     user_system_prompt: str = Form(""),
+    prism_instructions: str = Form(""),
     domain: str = Form("general"),
     screen_context: str = Form("{}"),
     post_processing: str = Form("true"),
@@ -601,6 +837,9 @@ async def transcribe_dual(
     llm_model: str = Form(""),
     llm_api_key: str = Form(""),
     mode: str = Form("auto"),
+    mode_system_prompt: str = Form(""),
+    dual_stt_primary_only: str = Form("false"),
+    prism_flags: str = Form("{}"),
 ):
     t0 = time.perf_counter()
     temp_dir = tempfile.mkdtemp(prefix=VOICEFORGE_MKDTEMP_PREFIX)
@@ -616,6 +855,9 @@ async def transcribe_dual(
     t_upload = time.perf_counter()
 
     logger.info("[STT] Dual received audio: %s bytes", len(content))
+    primary_only = _truthy_form(dual_stt_primary_only)
+    flags = _parse_prism_flags(prism_flags)
+    sarvam_mode = "auto" if (mode or "").strip().lower() == "custom" else mode
 
     paths_to_clean: list[str] = [audio_path]
 
@@ -647,8 +889,6 @@ async def transcribe_dual(
             "groq": groq_stt,
             "assemblyai": assemblyai_stt,
             "deepgram": deepgram,
-            "local_whisper": local_whisper,
-            "indic_whisper": indic_whisper,
         }
 
         http_client = getattr(request.app.state, "http_client", None)
@@ -665,7 +905,7 @@ async def transcribe_dual(
                 if pid_lower == "sarvam":
                     result = await provider_module.transcribe(
                         path, model, language, api_key,
-                        dict_entries, timeout, selected_mode=mode,
+                        dict_entries, timeout, selected_mode=sarvam_mode,
                         stt_hint_prompt=hint,
                     )
                 elif pid_lower in ("openai", "groq", "assemblyai"):
@@ -685,23 +925,44 @@ async def transcribe_dual(
 
         # max_retries=0 for dual STT — if one provider fails, the other is
         # the fallback.  Retrying a failing provider just wastes 14-26 seconds.
-        primary_result, secondary_result = await asyncio.gather(
-            _with_timeout(
+        if primary_only:
+            primary_result = await _with_timeout(
                 lambda: run_stt(primary_provider, primary_model, primary_language, primary_api_key),
                 primary_provider,
                 timeout=_effective_stt_timeout(primary_lower, timeout),
                 is_factory=True,
                 max_retries=0,
-            ),
-            _with_timeout(
-                lambda: run_stt(secondary_provider, secondary_model, secondary_language, secondary_api_key),
-                secondary_provider,
-                timeout=_effective_stt_timeout(secondary_lower, timeout),
-                is_factory=True,
-                max_retries=0,
-            ),
-            return_exceptions=True,
-        )
+            )
+            pt_early = (primary_result.get("transcript") or "").strip()
+            if pt_early:
+                secondary_result = {"transcript": "", "error": None, "skipped_dual_stt_primary_only": True}
+                logger.info("[STT Dual] dual_stt_primary_only: skipping secondary (primary has transcript)")
+            else:
+                secondary_result = await _with_timeout(
+                    lambda: run_stt(secondary_provider, secondary_model, secondary_language, secondary_api_key),
+                    secondary_provider,
+                    timeout=_effective_stt_timeout(secondary_lower, timeout),
+                    is_factory=True,
+                    max_retries=0,
+                )
+        else:
+            primary_result, secondary_result = await asyncio.gather(
+                _with_timeout(
+                    lambda: run_stt(primary_provider, primary_model, primary_language, primary_api_key),
+                    primary_provider,
+                    timeout=_effective_stt_timeout(primary_lower, timeout),
+                    is_factory=True,
+                    max_retries=0,
+                ),
+                _with_timeout(
+                    lambda: run_stt(secondary_provider, secondary_model, secondary_language, secondary_api_key),
+                    secondary_provider,
+                    timeout=_effective_stt_timeout(secondary_lower, timeout),
+                    is_factory=True,
+                    max_retries=0,
+                ),
+                return_exceptions=True,
+            )
         t_stt = time.perf_counter()
 
         if isinstance(primary_result, Exception):
@@ -711,8 +972,8 @@ async def transcribe_dual(
             logger.warning("Secondary STT exception: %s", secondary_result)
             secondary_result = {"error": str(secondary_result), "transcript": ""}
 
-        primary_transcript = primary_result.get("transcript", "")
-        secondary_transcript = secondary_result.get("transcript", "")
+        primary_transcript = strip_sound_event_parentheticals(primary_result.get("transcript", ""))
+        secondary_transcript = strip_sound_event_parentheticals(secondary_result.get("transcript", ""))
 
         if not primary_transcript.strip() and not secondary_transcript.strip():
             p_err = primary_result.get("error", "unknown")
@@ -740,11 +1001,11 @@ async def transcribe_dual(
                 "secondary_provider": secondary_provider,
                 "primary_error": primary_result.get("error"),
                 "secondary_error": secondary_result.get("error"),
-                "merged_transcript": raw_transcript,
+                "merged_transcript": _finalize_output(raw_transcript),
                 "raw": True,
             }
 
-        if not llm_api_key:
+        if _needs_llm_api_key(llm_provider, llm_api_key):
             return {
                 "primary_transcript": primary_transcript,
                 "secondary_transcript": secondary_transcript,
@@ -752,110 +1013,103 @@ async def transcribe_dual(
                 "secondary_provider": secondary_provider,
                 "primary_error": primary_result.get("error"),
                 "secondary_error": secondary_result.get("error"),
-                "merged_transcript": raw_transcript,
+                "merged_transcript": _finalize_output(raw_transcript),
                 "raw": True,
                 "warning": "No LLM API key configured. Returning raw transcript.",
             }
 
-        # ── Fast-path merge: skip PRISM LLM when providers agree ─────────
-        stt_results = []
-        if primary_transcript.strip():
-            stt_results.append(STTResult(
-                transcript=primary_transcript,
-                confidence=confidence_from_provider_result(primary_lower, primary_result),
-                provider=primary_lower,
-            ))
-        if secondary_transcript.strip():
-            stt_results.append(STTResult(
-                transcript=secondary_transcript,
-                confidence=confidence_from_provider_result(secondary_lower, secondary_result),
-                provider=secondary_lower,
-            ))
-
-        if len(stt_results) >= 2:
-            merge_result = merge_transcripts(stt_results)
-            if merge_result.path == "fast_path" and merge_result.transcript.strip():
-                logger.info("[STT Dual] Fast-path merge succeeded (%s), skipping PRISM LLM", merge_result.sources_used)
-                fast_text = apply_snippets(merge_result.transcript)
-                timing = {"upload_ms": round((t_upload - t0) * 1000, 1), "stt_ms": round((t_stt - t_upload) * 1000, 1), "merge_ms": round((time.perf_counter() - t_stt) * 1000, 1), "total_ms": _ms_since(t0)}
-                logger.info("[STT timing] /transcribe-dual (fast_path) %s", timing)
-                return {
-                    "primary_transcript": primary_transcript,
-                    "secondary_transcript": secondary_transcript,
-                    "primary_provider": primary_provider,
-                    "secondary_provider": secondary_provider,
-                    "primary_error": primary_result.get("error"),
-                    "secondary_error": secondary_result.get("error"),
-                    "primary_speech_model_used": primary_result.get("speech_model_used"),
-                    "secondary_speech_model_used": secondary_result.get("speech_model_used"),
-                    "speakers": primary_result.get("speakers", []) or secondary_result.get("speakers", []),
-                    "merged_transcript": fast_text,
-                    "merge_path": "fast_path",
-                    "merge_confidence": merge_result.confidence,
-                    "sources_used": merge_result.sources_used,
-                    "raw": False,
-                    "timing": timing,
-                }
-            # Fall through to PRISM LLM if fast-path returned "llm_merge"
-
-        try:
-            ctx = _json.loads(screen_context) if screen_context else {}
-        except Exception:
-            ctx = {}
-
+        ctx_clean, vf_meta = _split_vf_screen_context(screen_context)
         corrections = load_corrections()
-        system_p, user_msg = build_prism_prompt(
-            user_system_prompt=user_system_prompt,
-            domain=domain,
-            mode=mode,
-            screen_context=ctx,
-            transcript_a=raw_transcript_a,
-            transcript_b=raw_transcript_b,
-            transcript_c=None,
-            learned_corrections=corrections,
-            provider_a=primary_lower,
-            provider_b=secondary_lower,
-            provider_c=None,
-            confidence_a=primary_result.get("confidence"),
-            confidence_b=secondary_result.get("confidence"),
-            confidence_c=None,
-            language=primary_language,
-        )
 
-        try:
-            prism_result = await call_prism_llm(
-                provider=llm_provider,
-                api_key=llm_api_key,
-                system_prompt=system_p,
-                user_message=user_msg,
-                model=llm_model or None,
+        if flags["singlePassPrism"]:
+            # Single-pass PRISM: merge + format in one LLM call
+            t_prism_start = time.perf_counter()
+            system_p, user_msg, screenshot_b64 = build_prism_prompt(
+                user_system_prompt=user_system_prompt,
+                domain=domain,
+                mode=mode,
+                screen_context=ctx_clean,
+                transcript_a=raw_transcript_a,
+                transcript_b=raw_transcript_b,
+                transcript_c=None,
+                learned_corrections=corrections,
+                provider_a=primary_lower,
+                provider_b=secondary_lower,
+                provider_c=None,
+                confidence_a=primary_result.get("confidence"),
+                confidence_b=secondary_result.get("confidence"),
+                confidence_c=None,
+                language=primary_language,
+                screenshot_base64=_prism_screenshot_b64(ctx_clean),
+                mode_system_prompt=mode_system_prompt,
+                user_dictionary=dict_entries,
+                prism_instructions=prism_instructions,
+                prism_flags=flags,
             )
-        except Exception as exc:
-            logger.error("[PRISM] LLM call failed in /transcribe-dual: %s", exc)
-            prism_result = ""
-
-        if not prism_result:
-            return {
-                "primary_transcript": primary_transcript,
-                "secondary_transcript": secondary_transcript,
-                "primary_provider": primary_provider,
-                "secondary_provider": secondary_provider,
-                "primary_error": primary_result.get("error"),
-                "secondary_error": secondary_result.get("error"),
-                "merged_transcript": raw_transcript,
-                "raw": True,
-                "warning": "PRISM LLM call failed. Returning raw transcript.",
+            try:
+                prism_result = await call_prism_llm(
+                    provider=llm_provider,
+                    api_key=llm_api_key,
+                    system_prompt=system_p,
+                    user_message=user_msg,
+                    model=llm_model or None,
+                    http_client=http_client,
+                    screenshot_base64=screenshot_b64,
+                )
+            except Exception as exc:
+                logger.error("[PRISM single-pass] Failed in /transcribe-dual: %s", exc)
+                prism_result = ""
+            prism_ms = round((time.perf_counter() - t_prism_start) * 1000, 1)
+            two_pass = {
+                "final_text": prism_result if prism_result else raw_transcript,
+                "is_raw": not bool(prism_result),
+                "merge_text": "",
+                "merge_ms": 0.0,
+                "format_ms": 0.0,
+                "merge_path": "single_pass",
             }
+            logger.info("[PRISM single-pass] /transcribe-dual: %.1fms, output=%d chars", prism_ms, len(prism_result))
+        else:
+            # Two-pass PRISM: Merge Pass → Format Pass
+            two_pass = await _run_two_pass_prism(
+                user_system_prompt=user_system_prompt,
+                domain=domain,
+                transcript_a=raw_transcript_a,
+                transcript_b=raw_transcript_b,
+                transcript_c=None,
+                learned_corrections=corrections,
+                provider_a=primary_lower,
+                provider_b=secondary_lower,
+                provider_c=None,
+                confidence_a=primary_result.get("confidence"),
+                confidence_b=secondary_result.get("confidence"),
+                confidence_c=None,
+                language=primary_language,
+                user_dictionary=dict_entries,
+                prism_instructions=prism_instructions,
+                mode=mode,
+                screen_context=ctx_clean,
+                screenshot_base64=_prism_screenshot_b64(ctx_clean),
+                mode_system_prompt=mode_system_prompt,
+                llm_provider=llm_provider,
+                llm_api_key=llm_api_key,
+                llm_model=llm_model,
+                http_client=http_client,
+                raw_transcript=raw_transcript,
+                prism_flags=flags,
+            )
+            prism_ms = round(two_pass["merge_ms"] + two_pass["format_ms"], 1)
 
-        t_prism = time.perf_counter()
-        final_text = apply_snippets(prism_result)
+        final_text = _finalize_output(two_pass["final_text"])
         timing = {
             "upload_ms": round((t_upload - t0) * 1000, 1),
             "stt_ms": round((t_stt - t_upload) * 1000, 1),
-            "prism_ms": round((t_prism - t_stt) * 1000, 1),
+            "merge_ms": two_pass["merge_ms"],
+            "format_ms": two_pass["format_ms"],
+            "prism_ms": prism_ms,
             "total_ms": _ms_since(t0),
         }
-        logger.info("[STT timing] /transcribe-dual (prism) %s", timing)
+        logger.info("[STT timing] /transcribe-dual %s", timing)
         return {
             "primary_transcript": primary_transcript,
             "secondary_transcript": secondary_transcript,
@@ -867,8 +1121,9 @@ async def transcribe_dual(
             "secondary_speech_model_used": secondary_result.get("speech_model_used"),
             "speakers": primary_result.get("speakers", []) or secondary_result.get("speakers", []),
             "merged_transcript": final_text,
-            "merge_path": "prism",
-            "raw": False,
+            "merge_text": two_pass.get("merge_text", ""),
+            "merge_path": two_pass["merge_path"] or "raw",
+            "raw": two_pass["is_raw"],
             "timing": timing,
         }
     finally:
@@ -897,6 +1152,7 @@ async def transcribe_dual_stream(
     timeout: int = Form(60),
     stt_hint_prompt: str = Form(""),
     user_system_prompt: str = Form(""),
+    prism_instructions: str = Form(""),
     domain: str = Form("general"),
     screen_context: str = Form("{}"),
     post_processing: str = Form("true"),
@@ -904,6 +1160,9 @@ async def transcribe_dual_stream(
     llm_model: str = Form(""),
     llm_api_key: str = Form(""),
     mode: str = Form("auto"),
+    mode_system_prompt: str = Form(""),
+    dual_stt_primary_only: str = Form("false"),
+    prism_flags: str = Form("{}"),
 ):
     """
     Streaming dual STT — NDJSON events for progressive UI updates.
@@ -954,10 +1213,12 @@ async def transcribe_dual_stream(
             providers_map = {
                 "sarvam": sarvam, "elevenlabs": elevenlabs, "openai": openai_stt,
                 "gemini": gemini_stt, "groq": groq_stt, "assemblyai": assemblyai_stt,
-                "deepgram": deepgram, "local_whisper": local_whisper, "indic_whisper": indic_whisper,
+                "deepgram": deepgram,
             }
 
             http_client = getattr(request.app.state, "http_client", None)
+            primary_only = _truthy_form(dual_stt_primary_only)
+            sarvam_mode = "auto" if (mode or "").strip().lower() == "custom" else mode
 
             async def run_stt(provider_id, model_name, language, api_key):
                 pid_lower = (provider_id or "").strip().lower()
@@ -970,7 +1231,7 @@ async def transcribe_dual_stream(
                     if pid_lower == "sarvam":
                         result = await provider_module.transcribe(
                             path, model_name, language, api_key,
-                            dict_entries, timeout, selected_mode=mode,
+                            dict_entries, timeout, selected_mode=sarvam_mode,
                             stt_hint_prompt=hint,
                         )
                     elif pid_lower in ("openai", "groq", "assemblyai"):
@@ -987,58 +1248,93 @@ async def transcribe_dual_stream(
                 except Exception as e:
                     return {"error": str(e), "transcript": ""}
 
-            # Run both STT providers and emit the first one as a draft
-            primary_task = asyncio.create_task(
-                _with_timeout(
+            if primary_only:
+                primary_result = await _with_timeout(
                     lambda: run_stt(primary_provider, primary_model, primary_language, primary_api_key),
                     primary_provider,
                     timeout=_effective_stt_timeout(primary_lower, timeout),
                     is_factory=True, max_retries=0,
                 )
-            )
-            secondary_task = asyncio.create_task(
-                _with_timeout(
-                    lambda: run_stt(secondary_provider, secondary_model, sec_lang, secondary_api_key),
-                    secondary_provider,
-                    timeout=_effective_stt_timeout(secondary_lower, timeout),
-                    is_factory=True, max_retries=0,
+                pt0 = (primary_result.get("transcript") or "").strip()
+                if pt0:
+                    secondary_result = {"transcript": "", "error": None, "skipped_dual_stt_primary_only": True}
+                    logger.info("[STT Dual Stream] dual_stt_primary_only: skipping secondary")
+                else:
+                    secondary_result = await _with_timeout(
+                        lambda: run_stt(secondary_provider, secondary_model, sec_lang, secondary_api_key),
+                        secondary_provider,
+                        timeout=_effective_stt_timeout(secondary_lower, timeout),
+                        is_factory=True, max_retries=0,
+                    )
+                first_transcript = (primary_result.get("transcript") or "").strip()
+                if first_transcript:
+                    yield _json.dumps({
+                        "stage": "first_done",
+                        "provider": primary_lower,
+                        "raw": primary_result.get("transcript", ""),
+                        "confidence": primary_result.get("confidence"),
+                        "speakers": primary_result.get("speakers", []),
+                    }) + "\n"
+                else:
+                    st = (secondary_result.get("transcript") or "").strip()
+                    if st:
+                        yield _json.dumps({
+                            "stage": "first_done",
+                            "provider": secondary_lower,
+                            "raw": secondary_result.get("transcript", ""),
+                            "confidence": secondary_result.get("confidence"),
+                            "speakers": secondary_result.get("speakers", []),
+                        }) + "\n"
+            else:
+                # Run both STT providers and emit the first one as a draft
+                primary_task = asyncio.create_task(
+                    _with_timeout(
+                        lambda: run_stt(primary_provider, primary_model, primary_language, primary_api_key),
+                        primary_provider,
+                        timeout=_effective_stt_timeout(primary_lower, timeout),
+                        is_factory=True, max_retries=0,
+                    )
                 )
-            )
+                secondary_task = asyncio.create_task(
+                    _with_timeout(
+                        lambda: run_stt(secondary_provider, secondary_model, sec_lang, secondary_api_key),
+                        secondary_provider,
+                        timeout=_effective_stt_timeout(secondary_lower, timeout),
+                        is_factory=True, max_retries=0,
+                    )
+                )
 
-            # Emit the first result as a draft
-            done, pending = await asyncio.wait(
-                [primary_task, secondary_task],
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            first_done = done.pop()
-            first_result = first_done.result() if not first_done.exception() else {"error": str(first_done.exception()), "transcript": ""}
-            first_provider = primary_lower if first_done is primary_task else secondary_lower
-            first_transcript = first_result.get("transcript", "")
+                done, pending = await asyncio.wait(
+                    [primary_task, secondary_task],
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                first_done = done.pop()
+                first_result = first_done.result() if not first_done.exception() else {"error": str(first_done.exception()), "transcript": ""}
+                first_provider = primary_lower if first_done is primary_task else secondary_lower
+                first_transcript = first_result.get("transcript", "")
 
-            if first_transcript.strip():
-                yield _json.dumps({
-                    "stage": "first_done",
-                    "provider": first_provider,
-                    "raw": first_transcript,
-                    "confidence": first_result.get("confidence"),
-                    "speakers": first_result.get("speakers", []),
-                }) + "\n"
+                if first_transcript.strip():
+                    yield _json.dumps({
+                        "stage": "first_done",
+                        "provider": first_provider,
+                        "raw": first_transcript,
+                        "confidence": first_result.get("confidence"),
+                        "speakers": first_result.get("speakers", []),
+                    }) + "\n"
 
-            # Wait for the second provider
-            if pending:
-                second_done_set = await asyncio.wait(pending)
-                second_done = second_done_set[0].pop()
-                second_result = second_done.result() if not second_done.exception() else {"error": str(second_done.exception()), "transcript": ""}
-            else:
-                second_result = {"error": "No second task", "transcript": ""}
+                if pending:
+                    second_done_set = await asyncio.wait(pending)
+                    second_done = second_done_set[0].pop()
+                    second_result = second_done.result() if not second_done.exception() else {"error": str(second_done.exception()), "transcript": ""}
+                else:
+                    second_result = {"error": "No second task", "transcript": ""}
 
-            # Assign results to primary/secondary
-            if first_done is primary_task:
-                primary_result = first_result
-                secondary_result = second_result
-            else:
-                primary_result = second_result
-                secondary_result = first_result
+                if first_done is primary_task:
+                    primary_result = first_result
+                    secondary_result = second_result
+                else:
+                    primary_result = second_result
+                    secondary_result = first_result
 
             t_stt = time.perf_counter()
 
@@ -1047,8 +1343,8 @@ async def transcribe_dual_stream(
             if isinstance(secondary_result, Exception):
                 secondary_result = {"error": str(secondary_result), "transcript": ""}
 
-            primary_transcript = primary_result.get("transcript", "")
-            secondary_transcript = secondary_result.get("transcript", "")
+            primary_transcript = strip_sound_event_parentheticals(primary_result.get("transcript", ""))
+            secondary_transcript = strip_sound_event_parentheticals(secondary_result.get("transcript", ""))
 
             if not primary_transcript.strip() and not secondary_transcript.strip():
                 p_err = primary_result.get("error", "unknown")
@@ -1071,95 +1367,110 @@ async def transcribe_dual_stream(
 
             do_post_process = post_processing.strip().lower() in ("true", "1", "yes")
 
-            if not do_post_process or mode == "raw" or not llm_api_key:
+            if not do_post_process or mode == "raw" or _needs_llm_api_key(llm_provider, llm_api_key):
                 timing = {"upload_ms": round((t_upload - t0) * 1000, 1), "stt_ms": round((t_stt - t_upload) * 1000, 1), "total_ms": _ms_since(t0)}
                 logger.info("[STT timing] /transcribe-dual-stream (raw) %s", timing)
-                yield _json.dumps({"stage": "complete", "transcript": raw_transcript, "raw": True, "timing": timing}) + "\n"
+                yield _json.dumps({"stage": "complete", "transcript": _finalize_output(raw_transcript), "raw": True, "timing": timing}) + "\n"
                 return
 
-            # ── Fast-path merge ──────────────────────────────────────────
-            stt_results = []
-            if primary_transcript.strip():
-                stt_results.append(STTResult(
-                    transcript=primary_transcript,
-                    confidence=confidence_from_provider_result(primary_lower, primary_result),
-                    provider=primary_lower,
-                ))
-            if secondary_transcript.strip():
-                stt_results.append(STTResult(
-                    transcript=secondary_transcript,
-                    confidence=confidence_from_provider_result(secondary_lower, secondary_result),
-                    provider=secondary_lower,
-                ))
-
-            if len(stt_results) >= 2:
-                merge_result = merge_transcripts(stt_results)
-                if merge_result.path == "fast_path" and merge_result.transcript.strip():
-                    logger.info("[STT Dual Stream] Fast-path merge succeeded, skipping PRISM")
-                    fast_text = apply_snippets(merge_result.transcript)
-                    timing = {"upload_ms": round((t_upload - t0) * 1000, 1), "stt_ms": round((t_stt - t_upload) * 1000, 1), "merge_ms": round((time.perf_counter() - t_stt) * 1000, 1), "total_ms": _ms_since(t0)}
-                    logger.info("[STT timing] /transcribe-dual-stream (fast_path) %s", timing)
-                    yield _json.dumps({
-                        "stage": "complete",
-                        "transcript": fast_text,
-                        "merge_path": "fast_path",
-                        "merge_confidence": merge_result.confidence,
-                        "raw": False,
-                        "timing": timing,
-                    }) + "\n"
-                    return
-
-            # ── PRISM LLM merge ──────────────────────────────────────────
-            try:
-                ctx = _json.loads(screen_context) if screen_context else {}
-            except Exception:
-                ctx = {}
-
+            ctx_clean, vf_meta = _split_vf_screen_context(screen_context)
             corrections = load_corrections()
-            system_p, user_msg = build_prism_prompt(
-                user_system_prompt=user_system_prompt,
-                domain=domain,
-                mode=mode,
-                screen_context=ctx,
-                transcript_a=primary_transcript,
-                transcript_b=secondary_transcript,
-                transcript_c=None,
-                learned_corrections=corrections,
-                provider_a=primary_lower,
-                provider_b=secondary_lower,
-                provider_c=None,
-                confidence_a=primary_result.get("confidence"),
-                confidence_b=secondary_result.get("confidence"),
-                confidence_c=None,
-                language=primary_language,
-            )
+            flags = _parse_prism_flags(prism_flags)
 
-            try:
-                prism_result = await call_prism_llm(
-                    provider=llm_provider,
-                    api_key=llm_api_key,
-                    system_prompt=system_p,
-                    user_message=user_msg,
-                    model=llm_model or None,
+            if flags["singlePassPrism"]:
+                # Single-pass PRISM: merge + format in one LLM call
+                t_prism_start = time.perf_counter()
+                system_p, user_msg, screenshot_b64 = build_prism_prompt(
+                    user_system_prompt=user_system_prompt,
+                    domain=domain,
+                    mode=mode,
+                    screen_context=ctx_clean,
+                    transcript_a=primary_transcript,
+                    transcript_b=secondary_transcript,
+                    transcript_c=None,
+                    learned_corrections=corrections,
+                    provider_a=primary_lower,
+                    provider_b=secondary_lower,
+                    provider_c=None,
+                    confidence_a=primary_result.get("confidence"),
+                    confidence_b=secondary_result.get("confidence"),
+                    confidence_c=None,
+                    language=primary_language,
+                    screenshot_base64=_prism_screenshot_b64(ctx_clean),
+                    mode_system_prompt=mode_system_prompt,
+                    user_dictionary=dict_entries,
+                    prism_instructions=prism_instructions,
+                    prism_flags=flags,
                 )
-            except Exception as exc:
-                logger.error("[PRISM] LLM call failed in /transcribe-dual-stream: %s", exc)
-                prism_result = ""
+                try:
+                    prism_result = await call_prism_llm(
+                        provider=llm_provider,
+                        api_key=llm_api_key,
+                        system_prompt=system_p,
+                        user_message=user_msg,
+                        model=llm_model or None,
+                        http_client=http_client,
+                        screenshot_base64=screenshot_b64,
+                    )
+                except Exception as exc:
+                    logger.error("[PRISM single-pass] Failed in /transcribe-dual-stream: %s", exc)
+                    prism_result = ""
+                prism_ms = round((time.perf_counter() - t_prism_start) * 1000, 1)
+                two_pass = {
+                    "final_text": prism_result if prism_result else raw_transcript,
+                    "is_raw": not bool(prism_result),
+                    "merge_text": "",
+                    "merge_ms": 0.0,
+                    "format_ms": 0.0,
+                    "merge_path": "single_pass",
+                }
+            else:
+                # Two-pass PRISM: Merge Pass → Format Pass
+                two_pass = await _run_two_pass_prism(
+                    user_system_prompt=user_system_prompt,
+                    domain=domain,
+                    transcript_a=primary_transcript,
+                    transcript_b=secondary_transcript,
+                    transcript_c=None,
+                    learned_corrections=corrections,
+                    provider_a=primary_lower,
+                    provider_b=secondary_lower,
+                    provider_c=None,
+                    confidence_a=primary_result.get("confidence"),
+                    confidence_b=secondary_result.get("confidence"),
+                    confidence_c=None,
+                    language=primary_language,
+                    user_dictionary=dict_entries,
+                    prism_instructions=prism_instructions,
+                    mode=mode,
+                    screen_context=ctx_clean,
+                    screenshot_base64=_prism_screenshot_b64(ctx_clean),
+                    mode_system_prompt=mode_system_prompt,
+                    llm_provider=llm_provider,
+                    llm_api_key=llm_api_key,
+                    llm_model=llm_model,
+                    http_client=http_client,
+                    raw_transcript=raw_transcript,
+                    prism_flags=flags,
+                )
+                prism_ms = round(two_pass["merge_ms"] + two_pass["format_ms"], 1)
 
-            t_prism = time.perf_counter()
-            final_text = apply_snippets(prism_result) if prism_result else raw_transcript
+            final_text = _finalize_output(two_pass["final_text"])
             timing = {
                 "upload_ms": round((t_upload - t0) * 1000, 1),
                 "stt_ms": round((t_stt - t_upload) * 1000, 1),
-                "prism_ms": round((t_prism - t_stt) * 1000, 1),
+                "merge_ms": two_pass["merge_ms"],
+                "format_ms": two_pass["format_ms"],
+                "prism_ms": prism_ms,
                 "total_ms": _ms_since(t0),
             }
-            logger.info("[STT timing] /transcribe-dual-stream (prism) %s", timing)
+            logger.info("[STT timing] /transcribe-dual-stream %s", timing)
             yield _json.dumps({
                 "stage": "complete",
                 "transcript": final_text,
-                "merge_path": "prism" if prism_result else None,
-                "raw": not bool(prism_result),
+                "merge_text": two_pass.get("merge_text", ""),
+                "merge_path": two_pass["merge_path"] or "raw",
+                "raw": two_pass["is_raw"],
                 "timing": timing,
             }) + "\n"
 
@@ -1189,6 +1500,7 @@ async def transcribe_multi(
     timeout: int = Form(60),
     stt_hint_prompt: str = Form(""),
     user_system_prompt: str = Form(""),
+    prism_instructions: str = Form(""),
     domain: str = Form("general"),
     screen_context: str = Form("{}"),
     post_processing: str = Form("true"),
@@ -1196,6 +1508,9 @@ async def transcribe_multi(
     llm_model: str = Form(""),
     llm_api_key: str = Form(""),
     mode: str = Form("auto"),
+    mode_system_prompt: str = Form(""),
+    dual_stt_primary_only: str = Form("false"),
+    prism_flags: str = Form("{}"),
 ):
     """
     Multi-STT: run N providers in parallel, apply fast-path or LLM merge.
@@ -1213,11 +1528,22 @@ async def transcribe_multi(
     except Exception:
         return JSONResponse(status_code=400, content={"error": "Invalid providers_json"})
 
-    if len(provider_configs) < 2:
+    if len(provider_configs) < 1:
+        return JSONResponse(
+            status_code=400,
+            content={"error": "Multi-STT requires at least one provider"},
+        )
+    primary_only_multi = _truthy_form(dual_stt_primary_only)
+    if primary_only_multi:
+        provider_configs = [provider_configs[0]]
+        logger.info("[STT Multi] dual_stt_primary_only: using first provider only")
+    elif len(provider_configs) < 2:
         return JSONResponse(
             status_code=400,
             content={"error": "Multi-STT requires at least 2 providers"},
         )
+
+    sarvam_mode_multi = "auto" if (mode or "").strip().lower() == "custom" else mode
 
     temp_dir = tempfile.mkdtemp(prefix=VOICEFORGE_MKDTEMP_PREFIX)
     ext = os.path.splitext(audio.filename or "audio.webm")[1] or ".webm"
@@ -1254,8 +1580,6 @@ async def transcribe_multi(
             "openai": openai_stt,
             "gemini": gemini_stt,
             "groq": groq_stt,
-            "local_whisper": local_whisper,
-            "indic_whisper": indic_whisper,
             "assemblyai": assemblyai_stt,
             "deepgram": deepgram,
         }
@@ -1278,7 +1602,7 @@ async def transcribe_multi(
                 if pid == "sarvam":
                     result = await mod.transcribe(
                         path, model, language, api_key,
-                        dict_entries, timeout, selected_mode=mode,
+                        dict_entries, timeout, selected_mode=sarvam_mode_multi,
                         stt_hint_prompt=hint,
                     )
                 elif pid in ("openai", "groq", "assemblyai"):
@@ -1327,7 +1651,7 @@ async def transcribe_multi(
                 detail="All STT providers failed. Check API keys and network.",
             )
 
-        transcripts = [r.get("transcript", "") for r in raw_results]
+        transcripts = [strip_sound_event_parentheticals(r.get("transcript", "")) for r in raw_results]
         raw_transcript_a = transcripts[0] if len(transcripts) > 0 else ""
         raw_transcript_b = transcripts[1] if len(transcripts) > 1 else None
         raw_transcript_c = transcripts[2] if len(transcripts) > 2 else None
@@ -1349,9 +1673,9 @@ async def transcribe_multi(
                  "error": r.get("error"), "speech_model_used": r.get("speech_model_used")}
                 for r in raw_results
             ]
-            return {"results": results_summary, "merged_transcript": raw_transcript, "raw": True}
+            return {"results": results_summary, "merged_transcript": _finalize_output(raw_transcript), "raw": True}
 
-        if not llm_api_key:
+        if _needs_llm_api_key(llm_provider, llm_api_key):
             results_summary = [
                 {"provider": r.get("provider", ""), "transcript": r.get("transcript", ""),
                  "error": r.get("error"), "speech_model_used": r.get("speech_model_used")}
@@ -1359,93 +1683,92 @@ async def transcribe_multi(
             ]
             return {
                 "results": results_summary,
-                "merged_transcript": raw_transcript,
+                "merged_transcript": _finalize_output(raw_transcript),
                 "raw": True,
                 "warning": "No LLM API key configured. Returning raw transcript.",
             }
 
-        # ── Fast-path merge: skip PRISM LLM when providers agree ─────────
-        stt_results_for_merge = [
-            STTResult(
-                transcript=r.get("transcript", ""),
-                confidence=confidence_from_provider_result(r.get("provider", ""), r),
-                provider=r.get("provider", ""),
-            )
-            for r in raw_results if r.get("transcript", "").strip()
-        ]
-        if len(stt_results_for_merge) >= 2:
-            merge_result = merge_transcripts(stt_results_for_merge)
-            if merge_result.path == "fast_path" and merge_result.transcript.strip():
-                logger.info("[STT Multi] Fast-path merge succeeded (%s), skipping PRISM LLM", merge_result.sources_used)
-                fast_text = apply_snippets(merge_result.transcript)
-                results_summary = [
-                    {"provider": r.get("provider", ""), "transcript": r.get("transcript", ""),
-                     "error": r.get("error"), "confidence": r.get("confidence"),
-                     "speech_model_used": r.get("speech_model_used")}
-                    for r in raw_results
-                ]
-                return {
-                    "results": results_summary,
-                    "merged_transcript": fast_text,
-                    "merge_path": "fast_path",
-                    "merge_confidence": merge_result.confidence,
-                    "sources_used": merge_result.sources_used,
-                    "raw": False,
-                }
-            # Fall through to PRISM LLM if fast-path returned "llm_merge"
-
-        try:
-            ctx = _json.loads(screen_context) if screen_context else {}
-        except Exception:
-            ctx = {}
-
+        ctx_clean, vf_meta = _split_vf_screen_context(screen_context)
         corrections = load_corrections()
-        # Use the first provider's language as the output language
         multi_language = provider_configs[0].get("language", "en") if provider_configs else "en"
-        system_p, user_msg = build_prism_prompt(
-            user_system_prompt=user_system_prompt,
-            domain=domain,
-            mode=mode,
-            screen_context=ctx,
-            transcript_a=raw_transcript_a,
-            transcript_b=raw_transcript_b,
-            transcript_c=raw_transcript_c,
-            learned_corrections=corrections,
-            provider_a=provider_name_a,
-            provider_b=provider_name_b,
-            provider_c=provider_name_c,
-            confidence_a=confidence_a,
-            confidence_b=confidence_b,
-            confidence_c=confidence_c,
-            language=multi_language,
-        )
+        flags = _parse_prism_flags(prism_flags)
 
-        try:
-            prism_result = await call_prism_llm(
-                provider=llm_provider,
-                api_key=llm_api_key,
-                system_prompt=system_p,
-                user_message=user_msg,
-                model=llm_model or None,
+        if flags["singlePassPrism"]:
+            # Single-pass PRISM: merge + format in one LLM call
+            system_p, user_msg, screenshot_b64 = build_prism_prompt(
+                user_system_prompt=user_system_prompt,
+                domain=domain,
+                mode=mode,
+                screen_context=ctx_clean,
+                transcript_a=raw_transcript_a,
+                transcript_b=raw_transcript_b,
+                transcript_c=raw_transcript_c,
+                learned_corrections=corrections,
+                provider_a=provider_name_a,
+                provider_b=provider_name_b,
+                provider_c=provider_name_c,
+                confidence_a=confidence_a,
+                confidence_b=confidence_b,
+                confidence_c=confidence_c,
+                language=multi_language,
+                screenshot_base64=_prism_screenshot_b64(ctx_clean),
+                mode_system_prompt=mode_system_prompt,
+                user_dictionary=dict_entries,
+                prism_instructions=prism_instructions,
+                prism_flags=flags,
             )
-        except Exception as exc:
-            logger.error("[PRISM] LLM call failed in /transcribe-multi: %s", exc)
-            prism_result = ""
-
-        if not prism_result:
-            results_summary = [
-                {"provider": r.get("provider", ""), "transcript": r.get("transcript", ""),
-                 "error": r.get("error"), "speech_model_used": r.get("speech_model_used")}
-                for r in raw_results
-            ]
-            return {
-                "results": results_summary,
-                "merged_transcript": raw_transcript,
-                "raw": True,
-                "warning": "PRISM LLM call failed. Returning raw transcript.",
+            try:
+                prism_result = await call_prism_llm(
+                    provider=llm_provider,
+                    api_key=llm_api_key,
+                    system_prompt=system_p,
+                    user_message=user_msg,
+                    model=llm_model or None,
+                    http_client=http_client,
+                    screenshot_base64=screenshot_b64,
+                )
+            except Exception as exc:
+                logger.error("[PRISM single-pass] Failed in /transcribe-multi: %s", exc)
+                prism_result = ""
+            two_pass = {
+                "final_text": prism_result if prism_result else raw_transcript,
+                "is_raw": not bool(prism_result),
+                "merge_text": "",
+                "merge_ms": 0.0,
+                "format_ms": 0.0,
+                "merge_path": "single_pass",
             }
+        else:
+            # Two-pass PRISM: Merge Pass → Format Pass
+            two_pass = await _run_two_pass_prism(
+                user_system_prompt=user_system_prompt,
+                domain=domain,
+                transcript_a=raw_transcript_a,
+                transcript_b=raw_transcript_b,
+                transcript_c=raw_transcript_c,
+                learned_corrections=corrections,
+                provider_a=provider_name_a,
+                provider_b=provider_name_b,
+                provider_c=provider_name_c,
+                confidence_a=confidence_a,
+                confidence_b=confidence_b,
+                confidence_c=confidence_c,
+                language=multi_language,
+                user_dictionary=dict_entries,
+                prism_instructions=prism_instructions,
+                mode=mode,
+                screen_context=ctx_clean,
+                screenshot_base64=_prism_screenshot_b64(ctx_clean),
+                mode_system_prompt=mode_system_prompt,
+                llm_provider=llm_provider,
+                llm_api_key=llm_api_key,
+                llm_model=llm_model,
+                http_client=http_client,
+                raw_transcript=raw_transcript,
+                prism_flags=flags,
+            )
 
-        final_text = apply_snippets(prism_result)
+        final_text = _finalize_output(two_pass["final_text"])
         results_summary = [
             {"provider": r.get("provider", ""), "transcript": r.get("transcript", ""),
              "error": r.get("error"), "speech_model_used": r.get("speech_model_used")}
@@ -1454,8 +1777,9 @@ async def transcribe_multi(
         return {
             "results": results_summary,
             "merged_transcript": final_text,
-            "merge_path": "prism",
-            "raw": False,
+            "merge_text": two_pass.get("merge_text", ""),
+            "merge_path": two_pass["merge_path"] or "raw",
+            "raw": two_pass["is_raw"],
         }
 
     finally:
@@ -1468,192 +1792,7 @@ async def transcribe_multi(
         _cleanup_paths(paths_to_clean)
 
 
-# ── Models status (for draft pipeline and Performance tab) ──
-
-
 @router.get("/models-status")
 async def models_status():
-    """Return status of local models (Whisper, IndicWhisper) for UI and draft pipeline."""
-    result: dict = {}
-    whisper_models: dict = {}
-    try:
-        from faster_whisper import WhisperModel  # noqa: F401
-        import huggingface_hub  # noqa: F401
-        cache_dir = Path(
-            os.environ.get("HF_HOME", str(Path.home() / ".cache" / "huggingface" / "hub"))
-        )
-        for mid in ("tiny", "base", "small"):
-            hf_name = f"Systran/faster-whisper-{mid}"
-            model_path = cache_dir / f"models--{hf_name.replace('/', '--')}"
-            downloaded = model_path.exists() and any(model_path.rglob("model.bin"))
-            size_mb = None
-            if downloaded:
-                try:
-                    size_mb = round(
-                        sum(f.stat().st_size for f in model_path.rglob("*") if f.is_file())
-                        / (1024 * 1024)
-                    )
-                except Exception:
-                    pass
-            whisper_models[mid] = {"downloaded": downloaded, "size_mb": size_mb}
-    except ImportError:
-        for mid in ("tiny", "base", "small"):
-            whisper_models[mid] = {"downloaded": False, "size_mb": None}
-    result["local_whisper"] = {"models": whisper_models}
-    try:
-        import transformers  # noqa: F401
-        cache_dir = Path(
-            os.environ.get("HF_HOME", str(Path.home() / ".cache" / "huggingface" / "hub"))
-        )
-        indic_path = cache_dir / "models--parthiv11--indic_whisper_nodcil"
-        result["indic_whisper"] = {"downloaded": indic_path.exists()}
-    except ImportError:
-        result["indic_whisper"] = {"downloaded": False}
-    return result
-
-
-@router.post("/delete-model")
-async def delete_model(body: dict | None = Body(None)):
-    provider = (body or {}).get("provider", "")
-    model_id = (body or {}).get("model", "")
-    if not provider or not model_id:
-        return JSONResponse(
-            status_code=400,
-            content={"success": False, "message": "provider and model required"},
-        )
-    cache_dir = Path(
-        os.environ.get("HF_HOME", str(Path.home() / ".cache" / "huggingface" / "hub"))
-    )
-    if provider == "local_whisper":
-        model_path = cache_dir / f"models--Systran--faster-whisper-{model_id}"
-    elif provider == "indic_whisper":
-        model_path = cache_dir / "models--parthiv11--indic_whisper_nodcil"
-    else:
-        return JSONResponse(
-            status_code=400,
-            content={"success": False, "message": f"Unknown provider: {provider}"},
-        )
-    if not model_path.exists():
-        return {"success": True, "message": "Model was not downloaded."}
-    try:
-        shutil.rmtree(model_path)
-        return {"success": True, "message": f"Model '{model_id}' deleted."}
-    except Exception as e:
-        return JSONResponse(
-            status_code=500, content={"success": False, "message": str(e)}
-        )
-
-
-# ── In-app download/install for Local Whisper and IndicWhisper (no terminal commands) ──
-
-async def _run_pip_install(packages: list[str], timeout: int = 300) -> tuple[bool, str]:
-    """Run pip install with current Python. Returns (success, message)."""
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            sys.executable, "-m", "pip", "install", "--quiet", *packages,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-        if proc.returncode != 0:
-            err = (stderr or stdout or b"").decode("utf-8", errors="replace").strip()
-            return False, err or f"pip exited with code {proc.returncode}"
-        return True, "Packages installed."
-    except asyncio.TimeoutError:
-        return False, "Installation timed out."
-    except FileNotFoundError:
-        return False, "pip not found. Run the app with Python (e.g. from source) to use in-app install."
-    except Exception as e:
-        return False, str(e)
-
-
-async def _download_local_whisper_model(model: str, timeout: int = 600) -> tuple[bool, str]:
-    """Trigger model download by loading WhisperModel in a subprocess."""
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            sys.executable, "-c",
-            f"from faster_whisper import WhisperModel; WhisperModel({repr(model)}, download_root=None)",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-        if proc.returncode != 0:
-            err = (stderr or b"").decode("utf-8", errors="replace").strip()
-            return False, err or f"Model download failed (code {proc.returncode})"
-        return True, f"Model '{model}' downloaded."
-    except asyncio.TimeoutError:
-        return False, "Model download timed out."
-    except Exception as e:
-        return False, str(e)
-
-
-async def _download_indic_whisper_model(timeout: int = 600) -> tuple[bool, str]:
-    """Trigger IndicWhisper model download by loading pipeline in a subprocess."""
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            sys.executable, "-c",
-            (
-                "from transformers import pipeline; "
-                'pipeline("automatic-speech-recognition", model="parthiv11/indic_whisper_nodcil", chunk_length_s=30)'
-            ),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-        if proc.returncode != 0:
-            err = (stderr or b"").decode("utf-8", errors="replace").strip()
-            return False, err or "Model download failed."
-        return True, "IndicWhisper model downloaded."
-    except asyncio.TimeoutError:
-        return False, "Model download timed out."
-    except Exception as e:
-        return False, str(e)
-
-
-@router.post("/install-local-whisper")
-async def install_local_whisper(body: dict | None = Body(None)):
-    """Install faster-whisper and download the chosen model. No terminal commands needed. Restart app after install."""
-    model = (body or {}).get("model", "tiny")
-    # Step 1: pip install
-    ok, msg = await _run_pip_install(["faster-whisper"])
-    if not ok:
-        return JSONResponse(status_code=502, content={"success": False, "message": msg, "restart_required": False})
-    # Step 2: download model
-    ok2, msg2 = await _download_local_whisper_model(model)
-    if not ok2:
-        return JSONResponse(
-            status_code=502,
-            content={
-                "success": False,
-                "message": f"Packages installed but model download failed: {msg2}",
-                "restart_required": True,
-            },
-        )
-    return {
-        "success": True,
-        "message": f"Local Whisper and model '{model}' are ready. Restart VoiceForge to use them.",
-        "restart_required": True,
-    }
-
-
-@router.post("/install-indic-whisper")
-async def install_indic_whisper():
-    """Install transformers + torch and download IndicWhisper model. No terminal commands needed. Restart app after install."""
-    ok, msg = await _run_pip_install(["transformers", "torch", "sentencepiece"], timeout=400)
-    if not ok:
-        return JSONResponse(status_code=502, content={"success": False, "message": msg, "restart_required": False})
-    ok2, msg2 = await _download_indic_whisper_model()
-    if not ok2:
-        return JSONResponse(
-            status_code=502,
-            content={
-                "success": False,
-                "message": f"Packages installed but model download failed: {msg2}",
-                "restart_required": True,
-            },
-        )
-    return {
-        "success": True,
-        "message": "IndicWhisper is ready. Restart VoiceForge to use it.",
-        "restart_required": True,
-    }
+    """Legacy endpoint — local STT is not bundled; returns empty object."""
+    return {}

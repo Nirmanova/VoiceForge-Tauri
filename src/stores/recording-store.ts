@@ -34,9 +34,17 @@ interface RecordingStoreState {
   lastSTTSpeechModelUsed: string;
   primaryTranscript: string;
   secondaryTranscript: string;
+  /** Merge pass output (two-pass pipeline: merged text before format pass) */
+  mergeText: string;
   isDraft: boolean;
   /** STT confidence score (0–1) returned by the provider */
   confidence: number | null;
+  /** Current recording mode: dictation (default), command, or ask */
+  mode: "dictation" | "command" | "ask";
+  /** Last successful dictation output — fallback target text for command mode */
+  lastDictationOutput: string;
+  /** Target text captured for command mode (selected text or lastDictationOutput) */
+  targetText: string;
 
   setState: (state: RecordingState) => void;
   setRawTranscript: (text: string) => void;
@@ -52,8 +60,12 @@ interface RecordingStoreState {
   setLastSTT: (provider: string, model: string, language: string, speechModelUsed?: string) => void;
   setPrimaryTranscript: (primaryTranscript: string) => void;
   setSecondaryTranscript: (secondaryTranscript: string) => void;
+  setMergeText: (mergeText: string) => void;
   setIsDraft: (isDraft: boolean) => void;
   setConfidence: (confidence: number | null) => void;
+  setMode: (mode: "dictation" | "command" | "ask") => void;
+  setLastDictationOutput: (text: string) => void;
+  setTargetText: (text: string) => void;
   reset: () => void;
 }
 
@@ -77,8 +89,12 @@ export const useRecordingStore = create<RecordingStoreState>((set) => ({
   lastSTTSpeechModelUsed: "",
   primaryTranscript: "",
   secondaryTranscript: "",
+  mergeText: "",
   isDraft: false,
   confidence: null,
+  mode: "dictation",
+  lastDictationOutput: "",
+  targetText: "",
 
   setState: (state) =>
     set({ state, isRecording: state === "recording" }),
@@ -96,8 +112,12 @@ export const useRecordingStore = create<RecordingStoreState>((set) => ({
     set({ lastSTTProvider, lastSTTModel, lastSTTLanguage, lastSTTSpeechModelUsed: lastSTTSpeechModelUsed ?? "" }),
   setPrimaryTranscript: (primaryTranscript) => set({ primaryTranscript }),
   setSecondaryTranscript: (secondaryTranscript) => set({ secondaryTranscript }),
+  setMergeText: (mergeText) => set({ mergeText }),
   setIsDraft: (isDraft) => set({ isDraft }),
   setConfidence: (confidence) => set({ confidence }),
+  setMode: (mode) => set({ mode }),
+  setLastDictationOutput: (lastDictationOutput) => set({ lastDictationOutput }),
+  setTargetText: (targetText) => set({ targetText }),
   reset: () =>
     set({
       state: "idle",
@@ -119,7 +139,11 @@ export const useRecordingStore = create<RecordingStoreState>((set) => ({
       lastSTTSpeechModelUsed: "",
       primaryTranscript: "",
       secondaryTranscript: "",
+      mergeText: "",
       isDraft: false,
       confidence: null,
+      mode: "dictation",
+      targetText: "",
+      // NOTE: lastDictationOutput is intentionally NOT reset — persists across recordings
     }),
 }));

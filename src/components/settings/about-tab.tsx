@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useSettingsStore } from "@/stores/settings-store";
 import { Separator } from "@/components/ui/separator";
 import { Button } from "@/components/ui/button";
-import { electronAPI } from "@/lib/electron";
+import { nativeAPI } from "@/lib/native-api";
 
 export function AboutTab() {
   const [restarting, setRestarting] = useState(false);
@@ -69,7 +69,7 @@ export function AboutTab() {
           VoiceForge runs as a Windows desktop app. Install it to use launch at startup,
           auto-paste at cursor, and screen context for smarter mode selection.
         </p>
-        {electronAPI()?.restartBackend && (
+        {nativeAPI()?.restartBackend && (
           <Button
             variant="outline"
             size="sm"
@@ -77,7 +77,7 @@ export function AboutTab() {
             onClick={async () => {
               setRestarting(true);
               try {
-                const { ok } = await electronAPI()!.restartBackend!();
+                const { ok } = await nativeAPI()!.restartBackend!();
                 if (ok) window.location.reload();
               } finally {
                 setRestarting(false);

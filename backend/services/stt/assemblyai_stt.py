@@ -14,8 +14,10 @@ import httpx
 logger = logging.getLogger(__name__)
 
 BASE = "https://api.assemblyai.com/v2"
-ASSEMBLYAI_POLL_INTERVAL = 0.8  # seconds between polls
-MAX_POLLS = 30  # at 0.8s interval = 24 seconds max
+# Adaptive polling: start fast, ramp up. Catches quick completions without hammering the API.
+# Schedule: 0.3, 0.3, 0.5, 0.5, 0.8, 0.8, 1.0, 1.0, ... (1.0s for remaining)
+_POLL_SCHEDULE = [0.3, 0.3, 0.5, 0.5, 0.8, 0.8] + [1.0] * 24  # 30 entries
+MAX_POLLS = 30
 
 # API uses speech_models (array). Universal-3-Pro supports EN/ES/PT/FR/DE/IT; falls back to Universal-2 for others.
 _MODEL_MAP: dict[str, list[str]] = {
@@ -195,7 +197,7 @@ async def _run_transcription(
 
     for attempt in range(MAX_POLLS):
         if attempt > 0:
-            await asyncio.sleep(ASSEMBLYAI_POLL_INTERVAL)
+            await asyncio.sleep(_POLL_SCHEDULE[min(attempt, len(_POLL_SCHEDULE) - 1)])
         data = await _poll_once()
         if data is None:
             continue

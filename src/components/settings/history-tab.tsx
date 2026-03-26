@@ -11,7 +11,7 @@ import { useHistoryStore } from "@/stores/history-store";
 import { useSettingsStore } from "@/stores/settings-store";
 import { getHistoryApi, deleteHistoryApi, clearHistoryApi, saveCorrectionApi } from "@/lib/api-client";
 import { extractCorrections } from "@/lib/correction-diff";
-import { isElectron, electronAPI } from "@/lib/electron";
+import { isNativeApp, nativeAPI } from "@/lib/native-api";
 import { toast } from "sonner";
 import type { HistoryEntry } from "@/types";
 
@@ -64,7 +64,7 @@ export function HistoryTab({ onRegenerateFromHistory }: HistoryTabProps) {
   }, [useBackend, historyLimit]);
 
   useEffect(() => {
-    if (isElectron()) {
+    if (isNativeApp()) {
       setUseBackend(true);
     }
   }, []);
@@ -194,7 +194,7 @@ export function HistoryTab({ onRegenerateFromHistory }: HistoryTabProps) {
   };
 
   const playAudio = useCallback(async (entry: HistoryEntry) => {
-    if (!entry.audio_file_path || !electronAPI()?.readAudioFile) return;
+    if (!entry.audio_file_path || !nativeAPI()?.readAudioFile) return;
     if (playingId === entry.id) {
       audioRef.current?.pause();
       if (audioRef.current?.src) URL.revokeObjectURL(audioRef.current.src);
@@ -209,7 +209,7 @@ export function HistoryTab({ onRegenerateFromHistory }: HistoryTabProps) {
       audioRef.current = null;
     }
     try {
-      const buf = await electronAPI()!.readAudioFile!(entry.audio_file_path);
+      const buf = await nativeAPI()!.readAudioFile!(entry.audio_file_path);
       const blob = new Blob([buf], { type: "audio/wav" });
       const url = URL.createObjectURL(blob);
       const audio = new Audio(url);
@@ -483,7 +483,7 @@ export function HistoryTab({ onRegenerateFromHistory }: HistoryTabProps) {
                             </div>
                           </details>
                         )}
-                        {entry.audio_file_path && isElectron() && electronAPI()?.readAudioFile && (
+                        {entry.audio_file_path && isNativeApp() && nativeAPI()?.readAudioFile && (
                           <div className="flex items-center gap-2">
                             <Button
                               variant="outline"

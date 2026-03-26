@@ -3,6 +3,13 @@ import os
 import time
 from contextlib import asynccontextmanager
 
+# Configure root logger so all VoiceForge modules emit INFO+ to console
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    datefmt="%H:%M:%S",
+)
+
 logger = logging.getLogger(__name__)
 
 # CPU thread tuning — must be set before any ML library is imported.
@@ -22,7 +29,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from config import APP_VERSION, VOICEFORGE_MKDTEMP_PREFIX
-from routers import health, stt, llm, context, history, corrections, snippets
+from routers import health, stt, llm, context, history, corrections, snippets, command
+from routers import ollama as ollama_mgmt
 from services.hardware import get_device_config
 from services.llm.ollama import check_and_cache_ollama
 from state import set_backend_ready
@@ -169,6 +177,8 @@ app.include_router(context.router, prefix="/api/context")
 app.include_router(history.router, prefix="/api/history", tags=["history"])
 app.include_router(corrections.router, prefix="/api/corrections", tags=["corrections"])
 app.include_router(snippets.router, prefix="/api/snippets", tags=["snippets"])
+app.include_router(ollama_mgmt.router, prefix="/api/ollama", tags=["ollama"])
+app.include_router(command.router, prefix="/api/command", tags=["command"])
 
 
 @app.post("/api/test-key")
@@ -176,9 +186,6 @@ async def test_api_key(data: dict):
     provider = (data.get("provider") or "").strip().lower()
     api_key = (data.get("api_key") or "").strip()
     key_type = data.get("type", "stt")
-
-    if provider in ("local_whisper", "indic_whisper"):
-        return {"success": True, "message": "No API key required for this provider"}
 
     if not api_key:
         return {"success": False, "message": "No API key provided"}
@@ -253,6 +260,23 @@ async def test_api_key(data: dict):
                 if resp.status_code == 200:
                     return {"success": True, "message": "Deepgram API key is valid"}
                 return {"success": False, "message": "Invalid API key"}
+
+            elif provider == "perplexity":
+                resp = await client.post(
+                    "https://api.perplexity.ai/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": "sonar",
+                        "messages": [{"role": "user", "content": "ping"}],
+                        "max_tokens": 1,
+                    },
+                )
+                if resp.status_code == 200:
+                    return {"success": True, "message": "Perplexity API key is valid"}
+                return {"success": False, "message": "Invalid API key or quota error"}
 
             return {"success": True, "message": f"Key saved for {provider}"}
 

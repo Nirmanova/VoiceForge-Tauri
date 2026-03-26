@@ -19,6 +19,7 @@ router = APIRouter()
 class SaveCorrectionBody(BaseModel):
     original: str
     corrected: str
+    manual: bool = False
 
 
 class ApplyCorrectionBody(BaseModel):
@@ -27,8 +28,13 @@ class ApplyCorrectionBody(BaseModel):
 
 @router.post("")
 async def post_correction(body: SaveCorrectionBody):
-    """Record a user correction. Extracts word-level patterns."""
-    result = save_correction(body.original, body.corrected)
+    """Record a user correction.
+
+    When manual=True the wrong/correct pair is stored directly (for the
+    manual 'Add' UI).  Otherwise SequenceMatcher extracts word-level diffs
+    from two full texts (auto-learning from transcript edits).
+    """
+    result = save_correction(body.original, body.corrected, manual=body.manual)
     return result
 
 

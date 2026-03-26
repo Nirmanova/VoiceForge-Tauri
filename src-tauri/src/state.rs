@@ -6,8 +6,12 @@ pub struct AppState {
     pub backend_port: u16,
     pub is_quitting: bool,
     pub is_recording: bool,
+    /// True while Ask hotkey is held (Tauri) — ignore Ask keyup if not in an Ask capture.
+    pub ask_capture_active: bool,
     pub last_external_focus_time: i64,
     pub last_external_hwnd: Option<isize>,
+    /// After optimistic paste — same HWND for Ctrl+Z + polished paste.
+    pub pending_paste_hwnd: Option<isize>,
     pub context_enabled: bool,
     pub context_level: String,
     pub stored_context: Option<CapturedContext>,
@@ -54,8 +58,10 @@ impl Default for AppState {
             backend_port: 8000,
             is_quitting: false,
             is_recording: false,
+            ask_capture_active: false,
             last_external_focus_time: 0,
             last_external_hwnd: None,
+            pending_paste_hwnd: None,
             context_enabled: true,
             context_level: "app-only".to_string(),
             stored_context: None,

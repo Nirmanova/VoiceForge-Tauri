@@ -11,8 +11,19 @@ import type { DictionaryEntry } from "@/types";
 
 const CATEGORIES: DictionaryEntry["category"][] = ["name", "technical", "acronym", "jargon"];
 
-export function DictionaryTab() {
-  const { dictionary, addDictionaryEntry, updateDictionaryEntry, deleteDictionaryEntry, importDictionary } = useSettingsStore();
+const DOMAIN_OPTIONS = [
+  { value: "general", label: "General" },
+  { value: "accounts_audit", label: "Accounts & Audit (CA)" },
+  { value: "banking", label: "Banking & Finance" },
+  { value: "medical", label: "Medical & Healthcare" },
+  { value: "code", label: "Software & Technology" },
+  { value: "architecture", label: "Architecture & Construction" },
+] as const;
+
+type DictionaryTabProps = { embedded?: boolean };
+
+export function DictionaryTab({ embedded = false }: DictionaryTabProps) {
+  const { dictionary, addDictionaryEntry, updateDictionaryEntry, deleteDictionaryEntry, importDictionary, selectedDomain, setSelectedDomain } = useSettingsStore();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [filter, setFilter] = useState<string>("all");
   const [editing, setEditing] = useState<string | null>(null);
@@ -105,10 +116,49 @@ export function DictionaryTab() {
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
+      {!embedded && (
         <div>
           <h3 className="text-lg font-medium">Dictionary</h3>
-          <p className="text-sm text-muted-foreground">Custom words and pronunciations for better transcription.</p>
+          <p className="text-sm text-muted-foreground">Domain preset and custom vocabulary for better transcription.</p>
+        </div>
+      )}
+
+      {!embedded && (
+        <div className="space-y-2">
+          <Label htmlFor="domain-preset">Domain preset</Label>
+          <select
+            id="domain-preset"
+            value={selectedDomain}
+            onChange={(e) => setSelectedDomain(e.target.value)}
+            className="flex h-9 w-full max-w-md rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          >
+            {DOMAIN_OPTIONS.map((o) => (
+              <option key={o.value} value={o.value}>
+                {o.label}
+              </option>
+            ))}
+          </select>
+          <p className="text-xs text-muted-foreground max-w-xl">
+            Built-in term lists for PRISM (e.g. GST, ITR for CA). Combine with custom vocabulary below.
+          </p>
+        </div>
+      )}
+
+      <div className="flex items-center justify-between">
+        <div>
+          {embedded ? (
+            <>
+              <h4 className="font-medium">Custom vocabulary</h4>
+              <p className="text-xs text-muted-foreground">
+                Words and pronunciations sent to STT hints and PRISM (exact spellings when context fits).
+              </p>
+            </>
+          ) : (
+            <>
+              <h4 className="font-medium">Custom vocabulary</h4>
+              <p className="text-xs text-muted-foreground">Words and pronunciations sent to STT hints and PRISM.</p>
+            </>
+          )}
         </div>
         <div className="flex gap-2">
           <Button variant="outline" size="sm" onClick={handleExport} disabled={dictionary.length === 0}>

@@ -40,10 +40,47 @@ def _save(data: list, path: Path):
     path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
-def save_correction(original: str, corrected: str, promote_threshold: int = AUTO_PROMOTE_THRESHOLD) -> dict:
-    """Extract word-level corrections and save. Returns info about any auto-promotion."""
+def save_correction(
+    original: str,
+    corrected: str,
+    promote_threshold: int = AUTO_PROMOTE_THRESHOLD,
+    *,
+    manual: bool = False,
+) -> dict:
+    """Extract word-level corrections and save. Returns info about any auto-promotion.
+
+    When *manual* is True the wrong→correct pair is stored directly (no
+    SequenceMatcher diffing) with a high count so it is always applied.
+    """
     corrections = load_corrections()
     promoted_term = None
+
+    if manual:
+        # Direct manual entry — store the entire wrong/correct pair as-is.
+        # Use a high count so apply_corrections() always picks it up
+        # (its default min_count is 2).
+        wrong = original.strip()
+        right = corrected.strip()
+        if wrong and right and wrong.lower() != right.lower():
+            existing = next(
+                (c for c in corrections if c.get("wrong", "").lower() == wrong.lower()),
+                None,
+            )
+            if existing:
+                existing["correct"] = right
+                existing["count"] = max(existing.get("count", 1), AUTO_PROMOTE_THRESHOLD)
+                existing["manual"] = True
+            else:
+                corrections.append({
+                    "wrong": wrong,
+                    "correct": right,
+                    "count": AUTO_PROMOTE_THRESHOLD,
+                    "manual": True,
+                })
+        _save(corrections, CORRECTIONS_PATH)
+        return {"promoted": promoted_term}
+
+    # Auto-learning path: diff two texts and extract single-word replacements.
     sm = SequenceMatcher(None, original.split(), corrected.split())
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
         if tag == "replace" and (i2 - i1) == 1 and (j2 - j1) == 1:

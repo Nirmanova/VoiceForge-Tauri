@@ -18,8 +18,6 @@ const KEYCHAIN_KEYS: &[&str] = &[
     "keychain:elevenlabs",
     "keychain:assemblyai",
     "keychain:deepgram",
-    "keychain:local_whisper",
-    "keychain:indic_whisper",
 ];
 
 /// Settings keys to migrate (non-keychain, non-transient)

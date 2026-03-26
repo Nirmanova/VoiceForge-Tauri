@@ -115,8 +115,7 @@ def run():
         src = inspect.getsource(groq_stt.transcribe)
         assert "reserved" in src
         assert "PROMPT_LIMIT" in src or "800" in src
-        assert "accent_suffix" in src
-        assert "vocab_suffix" in src
+        assert "high_priority" in src
         results.append(("V8", "PASS", "groq_stt has reserve-space logic"))
     except Exception as e:
         results.append(("V8", "FAIL", str(e)))
@@ -128,8 +127,7 @@ def run():
         src = inspect.getsource(openai_stt.transcribe)
         assert "reserved" in src
         assert "PROMPT_LIMIT" in src or "800" in src
-        assert "accent_suffix" in src
-        assert "vocab_suffix" in src
+        assert "high_priority" in src
         results.append(("V9", "PASS", "openai_stt has reserve-space logic"))
     except Exception as e:
         results.append(("V9", "FAIL", str(e)))

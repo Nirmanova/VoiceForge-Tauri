@@ -2,19 +2,15 @@ import { STT_PROVIDERS, VOICE_COMMANDS_INSTRUCTION, ACCURACY_GUARDRAILS } from "
 import type { DictionaryEntry } from "@/types";
 
 /**
- * ARCHITECTURE NOTE — LLM Merge Path
+ * ARCHITECTURE NOTE — Dual / multi STT
  *
- * The dual-STT LLM merge runs entirely in the frontend, not the backend.
- * Flow:
- *   1. Two parallel STT calls complete (Sarvam + ElevenLabs or configured pair)
- *   2. buildDualSTTSystemPrompt() constructs the system prompt here
- *   3. floating-widget.tsx calls processWithLLM / processWithLLMStream with
- *      the user's configured LLM provider (e.g. Groq Llama 4 Maverick)
- *   4. The merged transcript is returned to the UI
+ * The active pipeline merges on the backend: `/stt/transcribe-dual-stream`,
+ * `/stt/transcribe-dual`, `/stt/transcribe-multi` run parallel STT, then
+ * `stt_merge.merge_transcripts` (fast path) and/or PRISM (`build_prism_prompt` +
+ * `call_prism_llm`) for LLM merge/polish. Same LLM provider as Settings.
  *
- * The backend stt_merge.py module exists but is NOT used in the active pipeline.
- * The merge LLM is the same provider as the rest of the pipeline — there is no
- * separate merge-specific provider setting.
+ * The helpers below (`buildDualSTTSystemPrompt`, `buildDualSTTUserMessage`) are
+ * kept for tooling or legacy flows — they are not wired into floating-widget.
  */
 
 /**

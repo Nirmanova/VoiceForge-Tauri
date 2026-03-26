@@ -25,6 +25,7 @@ DEFAULT_MODEL = "qwen3:8b"
 # Cached at startup — never queried per-call.
 _ollama_available: Optional[bool] = None
 _ollama_model_name: Optional[str] = None
+_ollama_models: list[str] = []
 
 
 # ── Startup probe (synchronous — called from executor) ───────────────────
@@ -32,22 +33,35 @@ _ollama_model_name: Optional[str] = None
 def check_and_cache_ollama() -> bool:
     """Synchronous probe called once at startup via run_in_executor.
 
-    Caches result in module-level ``_ollama_available``.
+    Caches result in module-level ``_ollama_available`` and ``_ollama_models``.
     Never call this per-transcription — always use ``is_ollama_ready()``.
     """
-    global _ollama_available, _ollama_model_name
+    global _ollama_available, _ollama_model_name, _ollama_models
     try:
         resp = httpx.get(f"{OLLAMA_BASE_URL}/api/tags", timeout=3.0)
         if resp.status_code == 200:
-            models = [m["name"] for m in resp.json().get("models", [])]
-            match = next((m for m in models if DEFAULT_MODEL in m), None)
-            _ollama_available = match is not None
+            raw_models = resp.json().get("models", [])
+            all_names = []
+            for m in raw_models:
+                name = m.get("name", "")
+                all_names.append(name)
+                # Also add short form without tag (e.g. "qwen3:8b" → "qwen3")
+                if ":" in name:
+                    short = name.split(":")[0]
+                    if short not in all_names:
+                        all_names.append(short)
+            _ollama_models = all_names
+            # Ollama is available if the server is reachable
+            _ollama_available = True
+            match = next((m for m in all_names if DEFAULT_MODEL in m), None)
             _ollama_model_name = match
         else:
             _ollama_available = False
+            _ollama_models = []
     except Exception:
         _ollama_available = False
-    logger.info("Ollama available: %s (model: %s)", _ollama_available, _ollama_model_name)
+        _ollama_models = []
+    logger.info("Ollama available: %s (models: %s)", _ollama_available, _ollama_models)
     return _ollama_available
 
 
@@ -64,6 +78,7 @@ def get_ollama_status() -> dict:
         "available": _ollama_available,
         "model": _ollama_model_name or DEFAULT_MODEL,
         "base_url": OLLAMA_BASE_URL,
+        "downloaded_models": _ollama_models,
     }
 
 
@@ -85,6 +100,9 @@ async def process(
     system_prompt: str,
     api_key: str = "",
     timeout: int = 30,
+    client: httpx.AsyncClient | None = None,
+    *,
+    max_retries: int = 3,
 ) -> dict:
     """Run LLM post-processing locally via Ollama.
 
@@ -106,21 +124,35 @@ async def process(
     }
 
     import asyncio as _asyncio
-    last_err = None
-    for attempt in range(3):
-        try:
-            async with httpx.AsyncClient(timeout=float(timeout)) as client:
+    owns_client = client is None
+    if owns_client:
+        client = httpx.AsyncClient(timeout=float(timeout))
+    try:
+        last_err = None
+        data = None
+        for attempt in range(max_retries):
+            try:
                 resp = await client.post(f"{OLLAMA_BASE_URL}/api/chat", json=payload)
                 resp.raise_for_status()
                 data = resp.json()
-            break
-        except (httpx.ConnectError, httpx.ReadTimeout, httpx.HTTPStatusError) as e:
-            last_err = e
-            if attempt < 2:
-                logger.warning("Ollama request failed (attempt %d/3): %s", attempt + 1, e)
-                await _asyncio.sleep(1.0 * (attempt + 1))
-            else:
-                raise Exception(f"Ollama failed after 3 attempts: {e}") from e
+                break
+            except (httpx.ConnectError, httpx.ReadTimeout, httpx.HTTPStatusError) as e:
+                last_err = e
+                if attempt < max_retries - 1:
+                    logger.warning(
+                        "Ollama request failed (attempt %d/%d): %s",
+                        attempt + 1,
+                        max_retries,
+                        e,
+                    )
+                    await _asyncio.sleep(1.0 * (attempt + 1))
+                else:
+                    raise Exception(
+                        f"Ollama failed after {max_retries} attempts: {e}"
+                    ) from e
+    finally:
+        if owns_client:
+            await client.aclose()
 
     processed = data.get("message", {}).get("content", text)
     return {
@@ -132,7 +164,7 @@ async def process(
     }
 
 
-async def process_stream(text: str, model: str, system_prompt: str, api_key: str = "", timeout: int = 30):
+async def process_stream(text: str, model: str, system_prompt: str, api_key: str = "", timeout: int = 30, client: httpx.AsyncClient | None = None):
     """Stream Ollama chat completion; yields (content_delta, usage_or_none)."""
     payload = {
         "model": model or _ollama_model_name or DEFAULT_MODEL,
@@ -144,7 +176,10 @@ async def process_stream(text: str, model: str, system_prompt: str, api_key: str
         "think": False,
         "options": {"temperature": 0.1, "num_predict": 2048},
     }
-    async with httpx.AsyncClient(timeout=float(timeout)) as client:
+    owns_client = client is None
+    if owns_client:
+        client = httpx.AsyncClient(timeout=float(timeout))
+    try:
         async with client.stream("POST", f"{OLLAMA_BASE_URL}/api/chat", json=payload) as resp:
             if resp.status_code != 200:
                 body = await resp.aread()
@@ -168,3 +203,53 @@ async def process_stream(text: str, model: str, system_prompt: str, api_key: str
             if usage is None:
                 usage = {}
             yield "", usage
+    finally:
+        if owns_client:
+            await client.aclose()
+
+
+async def stream_chat_completion(
+    messages: list[dict],
+    model: str,
+    api_key: str = "",
+    timeout: int = 120,
+    client: httpx.AsyncClient | None = None,
+):
+    """Stream Ollama /api/chat with arbitrary messages (conversation mode)."""
+    payload = {
+        "model": model or _ollama_model_name or DEFAULT_MODEL,
+        "messages": messages,
+        "stream": True,
+        "think": False,
+        "options": {"temperature": 0.2, "num_predict": 2048},
+    }
+    owns_client = client is None
+    if owns_client:
+        client = httpx.AsyncClient(timeout=float(timeout))
+    try:
+        async with client.stream("POST", f"{OLLAMA_BASE_URL}/api/chat", json=payload) as resp:
+            if resp.status_code != 200:
+                body = await resp.aread()
+                raise Exception(f"Ollama error: {resp.status_code} - {body.decode()}")
+            usage = None
+            async for line in resp.aiter_lines():
+                if not line.strip():
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                content = obj.get("message", {}).get("content", "")
+                if content:
+                    yield content, None
+                if obj.get("done"):
+                    usage = {
+                        "prompt_tokens": obj.get("prompt_eval_count", 0),
+                        "completion_tokens": obj.get("eval_count", 0),
+                    }
+            if usage is None:
+                usage = {}
+            yield "", usage
+    finally:
+        if owns_client:
+            await client.aclose()

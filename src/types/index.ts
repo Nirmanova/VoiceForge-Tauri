@@ -7,14 +7,6 @@ export interface Mode {
   voiceCommandsEnabled?: boolean;
 }
 
-export interface WindowModeRule {
-  id: string;
-  appPattern: string;      // matched against appName or windowTitle (case-insensitive)
-  modeId: string;          // which mode to activate
-  matchType: "contains" | "exact" | "startsWith";
-  enabled: boolean;
-}
-
 export interface DictionaryEntry {
   id: string;
   word: string;
@@ -133,10 +125,9 @@ export interface ApiKeys {
   groq: string;
   anthropic: string;
   assemblyai: string;
-  local_whisper: string;
-  indic_whisper: string;
   ollama: string;
   deepgram: string;
+  perplexity: string;
 }
 
 export interface AudioSettings {
@@ -150,6 +141,28 @@ export interface AudioSettings {
 }
 
 export type ContextLevel = "app-only" | "screen-ocr" | "vision";
+
+/** Granular toggles for individual PRISM prompt components. */
+export interface PrismFlags {
+  /** User's word selection & accuracy rules (Settings → Prompts). */
+  prismInstructions: boolean;
+  /** Predefined domain terms (CA, Banking, Medical, Code, Architecture). */
+  domainVocabulary: boolean;
+  /** User's dictionary entries sent to STT hints and LLM. */
+  customVocabulary: boolean;
+  /** Auto-learned word corrections from editing history. */
+  learnedCorrections: boolean;
+  /** Custom system prompt (Settings → Prompts). */
+  userProfile: boolean;
+  /** Active app name & window title. */
+  screenContext: boolean;
+  /** Screenshot sent to vision-capable LLM. */
+  screenshot: boolean;
+  /** Mode-specific formatting rules (dictation, email, chat, code). */
+  outputMode: boolean;
+  /** Dual STT: combine merge + format into 1 LLM call instead of 2. */
+  singlePassPrism: boolean;
+}
 
 export interface AdvancedSettings {
   requestTimeout: number;
@@ -165,8 +178,30 @@ export interface AdvancedSettings {
   sttHintPrompt: string;
   accentNormalizationEnabled: boolean;
   accentNormalizationPrompt: string;
-  /** Indian number formatting: "twelve lakh" → "12,00,000". Default on. */
-  indianFormatEnabled: boolean;
   /** Auto-promote to vocabulary after N corrections. Default 3. */
   correctionPromoteThreshold: number;
+  /** Block recording start until /api/health responds (avoids dead-air when backend is down). */
+  requirePipelineReady: boolean;
+  /** Dual/multi STT: if primary returns text, skip other engines (faster, no cross-provider merge). */
+  dualSttPrimaryOnly?: boolean;
+  /** Granular PRISM component toggles for testing and latency control. */
+  prismFlags?: PrismFlags;
+  /** Keep mic stream alive after recording for instant next start. 0 = disabled. Default 30s. */
+  micPreWarmSeconds?: number;
+}
+
+/** Keyboard shortcuts (global). recordingTriggerMode / quickCorrect are Tauri-first; Electron uses toggle-only for the main key. */
+export interface HotkeysConfig {
+  toggleRecording: string;
+  cycleMode: string;
+  reprocess: string;
+  toggleDualSTT: string;
+  cancelRecording: string;
+  recordingTriggerMode: "toggle" | "hold";
+  /** Global shortcut to start "quick correction" (clipboard + speak). Empty = disabled. */
+  quickCorrect: string;
+  /** Global shortcut for Command Mode (select text + speak editing command). Empty = disabled. */
+  commandMode: string;
+  /** Global shortcut for Ask / conversation mode. Empty = disabled. */
+  askHotkey: string;
 }

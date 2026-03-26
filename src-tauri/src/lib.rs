@@ -3,6 +3,7 @@ mod commands;
 mod db;
 mod foreground_window;
 mod migrate;
+pub mod screenshot;
 mod state;
 
 use std::sync::Mutex;
@@ -76,6 +77,11 @@ pub fn run() {
             // Hotkeys
             commands::hotkeys::update_hotkeys,
             commands::hotkeys::validate_hotkey,
+            commands::hotkeys::hotkey_capture_uses_native_polling,
+            commands::hotkeys::pause_global_hotkeys,
+            commands::hotkeys::resume_global_hotkeys,
+            commands::hotkeys::start_hotkey_capture,
+            commands::hotkeys::stop_hotkey_capture,
             // Context
             commands::context::get_last_context,
             commands::context::clear_context,
@@ -85,6 +91,14 @@ pub fn run() {
             commands::pill::update_pill_state,
             commands::pill::hide_pill,
             commands::pill::save_pill_position,
+            // Ask overlay
+            commands::ask_window::show_ask,
+            commands::ask_window::hide_ask,
+            commands::ask_window::save_ask_position,
+            commands::ask_window::update_ask_view,
+            commands::ask_window::ask_window_close,
+            commands::ask_window::ask_window_minimize,
+            commands::ask_window::open_url_external,
             // Backend
             commands::backend_cmd::get_backend_port,
         ])

@@ -58,7 +58,7 @@ export function CorrectionsTab() {
     }
     setAdding(true);
     try {
-      await saveCorrectionApi(wrong, correct);
+      await saveCorrectionApi(wrong, correct, true);
       toast.success(`Correction added: "${wrong}" → "${correct}"`);
       setNewWrong("");
       setNewCorrect("");
